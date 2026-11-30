@@ -1449,9 +1449,10 @@ def test_nested_create_blocks_the_parent_and_logs_the_child_on_its_own(
     assert f"creating {child.object_id}" not in parent_log
     assert "leaf detail for child" not in parent_log
     assert "leaf detail for child" in child_log
-    # What furu has to say goes to the terminal, not into a run's log.
+    # What furu has to say goes to the terminal, not into a run's log, and a
+    # create hook loading a cached dependency says nothing.
     assert f"cached {child.object_id}" not in parent_log
-    assert f"cached {child.object_id}" in top_log
+    assert f"cached {child.object_id}" not in top_log
     assert f"blocked {parent.object_id} · 1 missing dependency" in top_log
     assert f"finished {child.object_id} ok" in top_log
 

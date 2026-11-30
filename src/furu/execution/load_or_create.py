@@ -310,12 +310,9 @@ def _load_or_block(objs: list[Spec], *, load: bool) -> list[object]:
     """
     look = Stored()
     rows = [look.row(obj) for obj in objs]
-    cached = [obj for obj, row in zip(objs, rows) if row is not None]
+    # Not logged: what a run loaded is in its dependencies, and a block is
+    # logged by whoever ran it.
     missing = [obj for obj, row in zip(objs, rows) if row is None]
-
-    if cached:
-        objs[0].logger.info("%s", _cached_to_build_msg(cached, missing))
-
     if missing:
         # What a launch would list for them: the classes under them can have
         # changed too.
