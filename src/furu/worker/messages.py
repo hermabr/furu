@@ -1,7 +1,8 @@
 """Every message between scripts, the manager and workers.
 
-A connection's first message says who is calling: a script sends ``submit``,
-a worker sends ``hello``.
+A connection's path says who is calling: a worker connects to
+``/workers/<pool>/<worker>`` and waits for jobs, a script connects to any
+other path and sends ``submit``.
 """
 
 from __future__ import annotations
@@ -64,8 +65,6 @@ class Job(Launch):
     # the spec class.
     class_dir: Path
     process: ProcessSettings
-    # The name its script gives its Slurm workers: its worker's job takes it.
-    slurm_job_name: str | None = None
 
     @property
     def label(self) -> str:
@@ -116,15 +115,6 @@ job_result_adapter: TypeAdapter[JobResult] = TypeAdapter(JobResult)
 
 # --- worker <-> manager --------------------------------------------------------
 
-
-class HelloMessage(_Message):
-    kind: Literal["hello"] = "hello"
-    worker: str
-    backend: str
-    pool: str
-    log: Path | None = None  # the worker's own log file, if it has one
-
-
 type ServerMessage = Annotated[Job | CancelMessage, Field(discriminator="kind")]
 
 server_message_adapter: TypeAdapter[ServerMessage] = TypeAdapter(ServerMessage)
@@ -141,7 +131,6 @@ class SlurmPool(_Message):
     sbatch_args: list[str]
     pre_worker_commands: list[str]
     use_job_arrays: bool
-    job_name: str
     idle_timeout_seconds: float
 
 
@@ -259,8 +248,3 @@ type ManagerMessage = Annotated[
 ]
 
 manager_message_adapter: TypeAdapter[ManagerMessage] = TypeAdapter(ManagerMessage)
-
-
-type FirstMessage = Annotated[SubmitMessage | HelloMessage, Field(discriminator="kind")]
-
-first_message_adapter: TypeAdapter[FirstMessage] = TypeAdapter(FirstMessage)

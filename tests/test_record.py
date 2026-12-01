@@ -141,7 +141,6 @@ def test_a_launch_writes_what_its_runs_point_to_and_each_run_gets_a_line(
 
     worker, line = _recorded(table)
     assert worker["host"] == socket.gethostname()
-    assert worker["backend"] == ("local-thread" if on_workers else "local")
     assert (worker["pid"] == os.getpid()) is not on_workers
     # The line holds the spec's own fields and what it points to. The runs
     # its create() loaded are in the value it points to.

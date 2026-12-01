@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import os
 import queue
 import threading
 import traceback
@@ -10,7 +9,6 @@ from typing import assert_never
 from websockets.exceptions import ConnectionClosed
 from websockets.sync.client import ClientConnection, connect
 
-from furu import slurm
 from furu.logging import get_logger
 from furu.worker import messages
 from furu.worker.execute import ChildSlot
@@ -46,36 +44,26 @@ def _start_job_thread(
     threading.Thread(target=run, name="furu-worker-job", daemon=True).start()
 
 
-def worker_loop(
-    *,
-    url: str,
-    pool: str,
-    component: str,
-    backend: str,
-    worker_log: Path | None = None,
-) -> None:
-    """Run jobs from the manager that started this worker, then exit.
+def worker_loop(url: str) -> None:
+    """Run jobs from the manager at ``url``, then exit.
 
-    The worker never reconnects: when the connection drops it finishes its
-    current job and exits. Only a worker with its own log (``worker_log``: a
-    Slurm worker's output file) notes what it ran there.
+    The URL ends in ``/workers/<pool>/<worker>``, which is all that says who
+    this worker is. It never reconnects: when the connection drops it finishes
+    its current job and exits. Only a Slurm worker has output of its own, its
+    job's output file, and notes there what it ran.
     """
-    logger = get_logger(component)
-    note = logger.info if worker_log is not None else logger.debug
-    child_slot = ChildSlot(worker=component, backend=backend, log=worker_log)
+    pool, worker = url.split("/")[-2:]
+    own_output = pool.startswith("slurm:")
+    logger = get_logger(worker)
+    note = logger.info if own_output else logger.debug
+    child_slot = ChildSlot(worker=worker)
     events: queue.Queue[_Event] = queue.Queue()
     job: messages.Job | None = None
     cancelled = threading.Event()  # replaced with each new job
     execution_log: Path | None = None
-    slurm_job_name = os.environ.get("SLURM_JOB_NAME")
     connected = True
     try:
         with connect(url, max_size=None) as connection:
-            connection.send(
-                messages.HelloMessage(
-                    worker=component, backend=backend, pool=pool, log=worker_log
-                ).model_dump_json()
-            )
             threading.Thread(
                 target=_read_messages,
                 args=(connection, events),
@@ -97,7 +85,7 @@ def worker_loop(
                     case messages.Job():
                         assert job is None
                         job = event
-                        if worker_log is not None:
+                        if own_output:
                             if job.execution_log != execution_log:
                                 execution_log = job.execution_log
                                 logger.info(
@@ -112,13 +100,6 @@ def worker_loop(
                             )
                         cancelled = threading.Event()
                         _start_job_thread(job, child_slot, cancelled, events)
-                        # So squeue shows whose job a worker of a shared pool
-                        # runs. Nice to have: not waited for, and may fail.
-                        if job.slurm_job_name not in (None, slurm_job_name):
-                            slurm_job_name = job.slurm_job_name
-                            me, name = f"JobId={component}", f"JobName={slurm_job_name}"
-                            rename = ("scontrol", "update", me, name)
-                            threading.Thread(target=slurm.run, args=rename).start()
                     case messages.CancelMessage():
                         if job is not None:
                             note("cancelled %s; killing child", job.label)

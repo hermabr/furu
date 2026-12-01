@@ -53,7 +53,7 @@ from furu.worker.messages import (
 
 @pytest.fixture
 def child_slot() -> Iterator[ChildSlot]:
-    slot = ChildSlot(worker="w0", backend="test")
+    slot = ChildSlot(worker="w0")
     try:
         yield slot
     finally:
@@ -110,7 +110,7 @@ def test_subprocess_environment_override_is_visible_in_child(
     # The child's own record begins with a line about it, and the run's start
     # event names the file.
     record, finished = plan.read(Path(events_of(leaf)[1]["provenance"]))
-    assert record["worker"].items() >= {"backend": "test", "pid": pid}.items()
+    assert record["worker"]["pid"] == pid
     assert finished["run"] == leaf._artifact_hash
 
 
@@ -385,7 +385,7 @@ def test_child_receives_anchored_directories(child_slot: ChildSlot) -> None:
 
 
 def test_one_worker_runs_jobs_from_two_repos_into_each_repo(tmp_path: Path) -> None:
-    slot = ChildSlot(worker="w0", backend="test")
+    slot = ChildSlot(worker="w0")
     pids_and_cwds: list[tuple[int, str]] = []
     code_dirs: list[Path] = []
     repo_roots: list[Path] = []

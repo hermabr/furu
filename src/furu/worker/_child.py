@@ -51,7 +51,6 @@ def main() -> int:
     sys.stdout.reconfigure(line_buffering=True)
 
     _set_config(_Config.model_validate_json(sys.stdin.readline()))
-    provenance._started_as.update(json.loads(sys.stdin.readline()))
     _configure_child_logging(worker_stderr)
 
     for line in sys.stdin:

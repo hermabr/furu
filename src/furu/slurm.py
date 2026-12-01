@@ -24,8 +24,8 @@ _GONE = frozenset(
 _cluster: str | None = None
 
 
-def run(*argv: str) -> str:
-    """Run a Slurm command and return its output.
+def run(*argv: str, input: str | None = None) -> str:
+    """Run a Slurm command, with ``input`` on its stdin, and return its output.
 
     Raises CalledProcessError if it fails, TimeoutExpired if it hangs and
     FileNotFoundError on a machine without Slurm. The variables that change
@@ -44,6 +44,7 @@ def run(*argv: str) -> str:
         text=True,
         timeout=60.0,
         env=environment,
+        input=input,
     ).stdout
 
 

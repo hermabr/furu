@@ -20,6 +20,7 @@ import math
 import subprocess
 import threading
 import time
+import traceback
 from collections import Counter, OrderedDict
 from collections.abc import Callable, Generator, Iterator
 from contextlib import contextmanager, suppress
@@ -36,6 +37,7 @@ from websockets.sync.server import ServerConnection, basic_auth, serve
 from furu import plan
 from furu.dag import Dag
 from furu.logging import _group_label, get_logger
+from furu.slurm_workers import SlurmWorkers
 from furu.storage import attempt_lock
 from furu.storage._layout import (
     attempt_parent_in,
@@ -44,15 +46,12 @@ from furu.storage._layout import (
     run_name,
 )
 from furu.storage.events import read_events
-from furu.worker.backends.local import LocalThreadPool
-from furu.worker.backends.protocol import WorkerPool
-from furu.worker.backends.slurm.pool import SlurmWorkerPool
+from furu.worker.loop import worker_loop
 from furu.worker.messages import (
     Batch,
     CancelMessage,
     ErrorMessage,
     GaveUpMessage,
-    HelloMessage,
     Job,
     JobCompletedResult,
     JobFailedResult,
@@ -68,7 +67,6 @@ from furu.worker.messages import (
     SlurmPool,
     SubmitMessage,
     WarningMessage,
-    first_message_adapter,
     job_result_adapter,
     script_message_adapter,
 )
@@ -148,7 +146,10 @@ class Manager:
     manager_dir: Path | None  # None for a script's in-process manager
     lock: threading.Condition = field(default_factory=threading.Condition)
     scripts: list[_Script] = field(default_factory=list)
-    pools: dict[str, WorkerPool] = field(default_factory=dict)
+    # The workers of its pools: the threads of the local ones, and what keeps
+    # the Slurm ones once a script asks for one.
+    local_workers: list[threading.Thread] = field(default_factory=list)
+    slurm: SlurmWorkers | None = None
     stopping: bool = False
     # What every spec that is not finished waits for.
     dag: Dag = field(default_factory=Dag)
@@ -172,7 +173,8 @@ class Manager:
     gave_up: set[str] = field(default_factory=set)
     leases: dict[ServerConnection, _Lease] = field(default_factory=dict)
     # The workers that wait for a job, longest first: their pool and since when.
-    # And what the script that last asked for each pool asked of its workers.
+    # And what the script that last asked for each pool asked of its workers:
+    # a pool is started when it is first asked for.
     idle: dict[ServerConnection, tuple[str, float]] = field(default_factory=dict)
     last_asked: dict[str, Pool] = field(default_factory=dict)
     # Each class folder and pair of plans a smaller batch was warned about.
@@ -214,18 +216,23 @@ class Manager:
                 manager.lock.notify_all()
             server.shutdown()  # closes every connection and waits for handlers
             thread.join(timeout=10)
-            for pool in manager.pools.values():
-                pool.stop()
+            for worker in manager.local_workers:
+                worker.join(timeout=10)
+            if manager.slurm is not None:
+                manager.slurm.stop()
 
     def _serve(self, connection: ServerConnection) -> None:
+        assert connection.request is not None
         try:
-            match first_message_adapter.validate_json(connection.recv(timeout=10)):
-                case SubmitMessage() as submit:
-                    self._serve_script(connection, submit)
-                case HelloMessage() as hello:
-                    self._serve_worker(connection, hello)
-                case _ as unreachable:
-                    assert_never(unreachable)
+            # A worker says who it is in the path it connects to.
+            match connection.request.path.split("/"):
+                case ["", "workers", pool, worker]:
+                    self._serve_worker(connection, pool=pool, worker=worker)
+                case _:
+                    submit = connection.recv(timeout=10)
+                    self._serve_script(
+                        connection, SubmitMessage.model_validate_json(submit)
+                    )
         except (ConnectionClosed, TimeoutError):
             pass
         finally:
@@ -284,10 +291,10 @@ class Manager:
     def _submit(self, script: _Script, message: SubmitMessage) -> None:
         with self.lock:
             script.pools = message.pools
-            self.last_asked |= message.pools
             for key, definition in message.pools.items():
-                if key not in self.pools:
-                    self.pools[key] = self._start_pool(key, definition)
+                if key not in self.last_asked:
+                    self._start_pool(key, definition)
+            self.last_asked |= message.pools
             queued = self._add(script, message)
             self.lock.notify_all()
         if queued:
@@ -409,22 +416,41 @@ class Manager:
         self.gave_up.discard(spec)
         del self.placed[spec], self.asked_by[spec]
 
-    def _start_pool(self, key: str, definition: Pool) -> WorkerPool:
+    def _start_pool(self, key: str, definition: Pool) -> None:
         logger.info("starting pool %s", key)
         match definition:
             case SlurmPool():
                 if self.manager_dir is None:
                     raise RuntimeError("slurm pools need a shared furu manager")
-                return SlurmWorkerPool(
-                    manager=self,
-                    key=key,
-                    definition=definition,
-                    directory=self.manager_dir / "workers" / key.replace(":", "-"),
-                )
+                if self.slurm is None:
+                    self.slurm = SlurmWorkers(self, self.manager_dir / "workers")
+                self.slurm.add(key, definition)
             case LocalPool():
-                return LocalThreadPool(manager=self, key=key, definition=definition)
+                # Threads that stay until the manager closes.
+                for index in range(definition.max_workers):
+                    thread = threading.Thread(
+                        target=self._run_local_worker,
+                        args=(key, f"w{index}"),
+                        name=f"furu-local-worker-{index}",
+                        daemon=True,
+                    )
+                    self.local_workers.append(thread)
+                    thread.start()
             case _ as unreachable:
                 assert_never(unreachable)
+
+    def _run_local_worker(self, pool: str, worker: str) -> None:
+        try:
+            worker_loop(f"{self.url}/workers/{pool}/{worker}")
+        except Exception as exc:  # noqa: BLE001 -- fault barrier: fail the runs instead
+            get_logger(worker).exception("local worker thread crashed")
+            self.notify(
+                pool,
+                ErrorMessage(
+                    reason="local worker thread crashed: "
+                    + traceback.format_exception_only(type(exc), exc)[-1].strip()
+                ),
+            )
 
     def _rerun(self, script: _Script, message: RerunMessage) -> None:
         with self.lock:
@@ -529,15 +555,22 @@ class Manager:
 
     # --- workers ---------------------------------------------------------------
 
-    def _serve_worker(self, connection: ServerConnection, hello: HelloMessage) -> None:
-        worker = hello.worker
+    def _serve_worker(
+        self, connection: ServerConnection, *, pool: str, worker: str
+    ) -> None:
         with self.lock:
-            known = hello.pool in self.pools
-        if not known:
+            definition = self.last_asked.get(pool)
+        if definition is None:
             logger.warning("worker %s belongs to no pool here; closing", worker)
             return
+        # A Slurm worker is named after its job, and so is its output file.
+        log = (
+            self.slurm.log(worker)
+            if self.slurm is not None and isinstance(definition, SlurmPool)
+            else None
+        )
         logger.debug("worker connected · %s", worker)
-        while (lease := self._lease(connection, pool=hello.pool)) is not None:
+        while (lease := self._lease(connection, pool=pool)) is not None:
             job = lease.job
             logger.info(
                 "leased %s to %s", job.label, worker, extra={"path": job.folder}
@@ -549,12 +582,12 @@ class Manager:
             except ConnectionClosed:  # the next _lease sees it and returns None
                 if self.stopping:  # the worker finishes its job alone; it hasn't failed
                     return
-                logger.warning("lost %s mid-job", worker, extra={"path": hello.log})
+                logger.warning("lost %s mid-job", worker, extra={"path": log})
                 result = JobFailedResult(error=f"worker {worker} disconnected")
             with self.lock:
                 del self.leases[connection]
-                if isinstance(result, JobCompletedResult):
-                    self.pools[lease.pool].job_completed()
+                if isinstance(result, JobCompletedResult) and self.slurm is not None:
+                    self.slurm.job_completed(pool)
                 self._finish(lease, result)
                 self.lock.notify_all()
             self._flush()
@@ -699,7 +732,7 @@ class Manager:
         throttle = self.placed[specs[0]].throttle
         lease = self.leases[connection] = _Lease(
             specs,
-            self._job(specs, pool),
+            self._job(specs),
             pool,
             None if throttle is None else throttle.key,
             time.monotonic(),
@@ -725,10 +758,9 @@ class Manager:
         ]
         return max(waits, default=0.0) + self.idle[connection][1] - time.monotonic()
 
-    def _job(self, specs: list[str], pool: str) -> Job:
+    def _job(self, specs: list[str]) -> Job:
         """The job that runs ``specs``: their lines and the lines their fields reach."""
         placed = self.placed[specs[0]]
-        asked = self.asked_by[specs[0]][0].pools.get(pool)
         lines = placed.plan.lines
         reached = dict.fromkeys(specs)
         pending = list(specs)
@@ -745,7 +777,6 @@ class Manager:
             lines=[lines[key] for key in reached],
             class_dir=placed.class_dir,
             process=placed.process,
-            slurm_job_name=asked.job_name if isinstance(asked, SlurmPool) else None,
             **dict(placed.plan.launch),
         )
 

@@ -85,7 +85,12 @@ def test_a_command_runs_without_what_changes_its_output_or_its_cluster(
         "capture_output": True,
         "text": True,
         "timeout": 60.0,
+        "input": None,
     }
+
+    # What sbatch reads when it is given no script file.
+    slurm.run("sbatch", "--parsable", input="#!/bin/bash\n")
+    assert (seen["argv"], seen["input"]) == (("sbatch", "--parsable"), "#!/bin/bash\n")
 
 
 def test_a_job_knows_its_cluster_from_its_environment(
