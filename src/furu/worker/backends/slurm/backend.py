@@ -21,7 +21,6 @@ class SlurmWorkerBackend:
 
     max_workers: int
     resources: SlurmResources
-    job_name: str = "furu-worker"
     idle_timeout_seconds: float = 60.0
     pre_worker_commands: tuple[str, ...] = ()
     export: SlurmExport = None
@@ -40,9 +39,7 @@ class SlurmWorkerBackend:
 
     @property
     def pool_key(self) -> str:
-        recipe = self.pool().model_dump(
-            exclude={"max_workers", "job_name", "idle_timeout_seconds"}
-        )
+        recipe = self.pool().model_dump(exclude={"max_workers", "idle_timeout_seconds"})
         return "slurm:" + _hash_dict_deterministically(
             {**recipe, "labels": list(self.labels)}
         )
@@ -62,6 +59,5 @@ class SlurmWorkerBackend:
             sbatch_args=[*self.resources.to_sbatch_args(), *export_args],
             pre_worker_commands=list(self.pre_worker_commands),
             use_job_arrays=self.use_job_arrays,
-            job_name=self.job_name,
             idle_timeout_seconds=self.idle_timeout_seconds,
         )

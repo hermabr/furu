@@ -13,7 +13,7 @@ from slurm_objects import SlurmTaskKind, SlurmWorkloadTask
 
 import furu
 import furu.execution.run_on_workers as run_module
-import furu.worker.backends.slurm.pool as pool_module
+import furu.slurm_workers as workers_module
 from furu.execution.manager import Manager
 from furu.worker.backends.slurm.backend import SlurmWorkerBackend
 from furu.worker.backends.slurm.resources import SlurmResources
@@ -73,7 +73,21 @@ def test_slurm_backend_runs_worker_job_end_to_end(
         scenario_id=scenario_id,
         duration_seconds=TASK_DURATION_SECONDS,
     )
-    monkeypatch.setattr(pool_module, "_POLL_INTERVAL_S", 0.1)
+    backend_a, backend_b = (
+        SlurmWorkerBackend(
+            max_workers=max_workers,
+            resources=SlurmResources(partition="debug", cpus_per_worker=cpus),
+            idle_timeout_seconds=worker_idle_timeout,
+            use_job_arrays=use_job_arrays,
+        )
+        for max_workers, cpus in ((A_WORKER_COUNT, 1), (B_WORKER_COUNT, 2))
+    )
+    # A pool's workers are named after it: squeue tells the pools apart.
+    a_job_name, b_job_name = (
+        f"f-{backend.pool_key.removeprefix('slurm:')}"
+        for backend in (backend_a, backend_b)
+    )
+    monkeypatch.setattr(workers_module, "_POLL_INTERVAL_S", 0.1)
     with Manager.serve(
         listen_host="0.0.0.0",
         connect_host="127.0.0.1",
@@ -84,25 +98,7 @@ def test_slurm_backend_runs_worker_job_end_to_end(
             "_connect_to_manager",
             lambda: run_module.connect(manager.url, max_size=None),
         )
-        furu.build(
-            final_tasks,
-            on=[
-                SlurmWorkerBackend(
-                    max_workers=A_WORKER_COUNT,
-                    resources=SlurmResources(partition="debug", cpus_per_worker=1),
-                    job_name="furu-worker-a",
-                    idle_timeout_seconds=worker_idle_timeout,
-                    use_job_arrays=use_job_arrays,
-                ),
-                SlurmWorkerBackend(
-                    max_workers=B_WORKER_COUNT,
-                    resources=SlurmResources(partition="debug", cpus_per_worker=2),
-                    job_name="furu-worker-b",
-                    idle_timeout_seconds=worker_idle_timeout,
-                    use_job_arrays=use_job_arrays,
-                ),
-            ],
-        )
+        furu.build(final_tasks, on=[backend_a, backend_b])
 
     results = {task.task_id: task.load_existing() for task in all_tasks}
 
@@ -143,42 +139,42 @@ def test_slurm_backend_runs_worker_job_end_to_end(
         cpus_per_task = _int(result["slurm_cpus_per_task"])
         match task.kind:
             case "a_only":
-                assert job_name == "furu-worker-a"
+                assert job_name == a_job_name
                 assert cpus_per_task == 1
             case "b_only":
-                assert job_name == "furu-worker-b"
+                assert job_name == b_job_name
                 assert cpus_per_task == 2
             case "shared":
-                assert job_name in {"furu-worker-a", "furu-worker-b"}
+                assert job_name in {a_job_name, b_job_name}
                 assert cpus_per_task in {1, 2}
 
-        if job_name == "furu-worker-a":
+        if job_name == a_job_name:
             a_worker_jobs.add(_worker_job_id(result, use_job_arrays=use_job_arrays))
-        elif job_name == "furu-worker-b":
+        elif job_name == b_job_name:
             b_worker_jobs.add(_worker_job_id(result, use_job_arrays=use_job_arrays))
 
     root_b_jobs = _worker_jobs_for(
         results,
         prefixes=("b0", "s0"),
-        job_name="furu-worker-b",
+        job_name=b_job_name,
         use_job_arrays=use_job_arrays,
     )
     stage1_b_jobs = _worker_jobs_for(
         results,
         prefixes=("b1",),
-        job_name="furu-worker-b",
+        job_name=b_job_name,
         use_job_arrays=use_job_arrays,
     )
     pre_b_gate_a_jobs = _worker_jobs_for(
         results,
         prefixes=("a0", "s0", "ag", "a1", "s1"),
-        job_name="furu-worker-a",
+        job_name=a_job_name,
         use_job_arrays=use_job_arrays,
     )
     stage2_a_jobs = _worker_jobs_for(
         results,
         prefixes=("a2",),
-        job_name="furu-worker-a",
+        job_name=a_job_name,
         use_job_arrays=use_job_arrays,
     )
     if expect_worker_restarts:

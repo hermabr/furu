@@ -21,7 +21,6 @@ from websockets.sync.server import ServerConnection, serve
 import furu
 import furu.dag as dag_module
 import furu.execution.manager as manager_module
-import furu.worker.loop as worker_loop_module
 from furu import Spec, Throttle, Worker, plan, slurm
 from furu.config import get_config
 from furu.core import attempt_parent
@@ -48,7 +47,6 @@ from furu.worker.messages import (
     CancelMessage,
     ErrorMessage,
     GaveUpMessage,
-    HelloMessage,
     Job,
     JobBlockedResult,
     JobCompletedResult,
@@ -57,6 +55,7 @@ from furu.worker.messages import (
     JobThrottle,
     Launch,
     LocalPool,
+    Pool,
     ProcessSettings,
     RerunMessage,
     ResultMessage,
@@ -255,7 +254,7 @@ class _ScriptedServer:
     """A hand-rolled manager that plays a fixed sequence of jobs."""
 
     server_url: str
-    hellos: list[HelloMessage] = field(default_factory=list)
+    paths: list[str] = field(default_factory=list)
     results: list[JobResult] = field(default_factory=list)
 
 
@@ -266,9 +265,8 @@ def _scripted_worker_server(
     record = _ScriptedServer(server_url="")
 
     def handler(connection: ServerConnection) -> None:
-        record.hellos.append(
-            HelloMessage.model_validate_json(connection.recv(timeout=5))
-        )
+        assert connection.request is not None
+        record.paths.append(connection.request.path)
         try:
             for job in jobs:
                 connection.send(job.model_dump_json())
@@ -1081,23 +1079,6 @@ def test_an_attempt_that_did_not_complete_waits_for_its_script_to_say_what_happe
     assert _lease(manager) is None and not manager.placed
 
 
-def test_scripts_that_share_a_slurm_pool_each_name_its_workers() -> None:
-    manager = Manager(url="ws://unused", manager_dir=None)
-    key = CPU_POOL.pool_key
-    backend = SlurmWorkerBackend(
-        max_workers=1, resources=SlurmResources(cpus_per_worker=1)
-    )
-    pools = [replace(backend, job_name=name).pool() for name in ("a", "b")]
-    for value, pool in enumerate(pools):
-        script, _ = _submit(
-            manager, [RunLeaf(value=value)], plan_path=_plan(pool.job_name)
-        )
-        script.pools = {key: pool}
-
-    # A job says the name that the script that answers for its specs gives.
-    assert [_leased(manager).job.slurm_job_name for _ in pools] == ["a", "b"]
-
-
 def test_idle_workers_of_a_shared_slurm_pool_wait_as_its_scripts_ask(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1441,23 +1422,21 @@ def test_a_working_folder_on_disk_whose_specs_wait_for_one_another_is_not_resume
 # --- the manager's server ------------------------------------------------------
 
 
-def _hello(
+def _connect_worker(
     url: str, *, worker: str = "raw-test-worker", pool: str = "cpu"
 ) -> ClientConnection:
-    connection = connect(url, legacy=True)
-    connection.send(
-        HelloMessage(worker=worker, backend="test", pool=pool).model_dump_json()
-    )
-    return connection
+    return connect(f"{url}/workers/{pool}/{worker}", legacy=True)
 
 
-def _submit_over(manager: Manager, *objs: Spec) -> ClientConnection:
+def _submit_over(
+    manager: Manager, *objs: Spec, pool: Pool | None = None
+) -> ClientConnection:
     """Connect as a script whose specs only the raw "cpu" pool runs."""
     _, submit = _new_run(objs, backends=(CPU_POOL,))
     alone = {"cpu": Batch(batch="alone", cap=1)}
     submit = submit.model_copy(
         update={
-            "pools": {"cpu": LocalPool(max_workers=0)},
+            "pools": {"cpu": pool or LocalPool(max_workers=0)},
             "groups": [
                 group.model_copy(update={"pools": alone}) for group in submit.groups
             ],
@@ -1503,7 +1482,7 @@ def test_job_round_trip_from_script_through_manager_to_worker() -> None:
             listen_host="127.0.0.1", connect_host="127.0.0.1", manager_dir=None
         ) as manager,
         _submit_over(manager, leaf) as script,
-        _hello(manager.url) as worker,
+        _connect_worker(manager.url) as worker,
     ):
         job = Job.model_validate_json(worker.recv(timeout=5))
         assert job.specs == [leaf.object_id]
@@ -1525,13 +1504,42 @@ def test_worker_disconnect_fails_its_job_for_the_script() -> None:
         ) as manager,
         _submit_over(manager, leaf) as script,
     ):
-        worker = _hello(manager.url, worker="doomed-worker")
+        worker = _connect_worker(manager.url, worker="doomed-worker")
         Job.model_validate_json(worker.recv(timeout=5))
         worker.close()
 
         assert _received(script) == _result(
             [leaf], JobFailedResult(error="worker doomed-worker disconnected")
         )
+
+
+def test_a_lost_slurm_worker_is_warned_about_with_its_output_file(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    leaf = RunLeaf(value=1)
+    # A pool that starts no worker of its own: Slurm is never asked.
+    pool = SlurmWorkerBackend(
+        max_workers=0, resources=SlurmResources(cpus_per_worker=1)
+    ).pool()
+
+    with (
+        _captured_furu_logs(caplog),
+        Manager.serve(
+            listen_host="127.0.0.1", connect_host="127.0.0.1", manager_dir=tmp_path
+        ) as manager,
+        _submit_over(manager, leaf, pool=pool) as script,
+    ):
+        worker = _connect_worker(manager.url, worker="100_3")
+        Job.model_validate_json(worker.recv(timeout=5))
+        worker.close()
+
+        assert _received(script) == _result(
+            [leaf], JobFailedResult(error="worker 100_3 disconnected")
+        )
+
+    # The worker said only its name, its job's id, which names its output too.
+    (lost,) = [r for r in caplog.records if r.getMessage() == "lost 100_3 mid-job"]
+    assert lost.__dict__["path"] == tmp_path / "workers" / "100_3.log"
 
 
 def test_worker_dropped_by_manager_shutdown_does_not_fail_its_job() -> None:
@@ -1542,7 +1550,7 @@ def test_worker_dropped_by_manager_shutdown_does_not_fail_its_job() -> None:
         ) as manager,
         _submit_over(manager, RunLeaf(value=1)) as script,
     ):
-        worker = _hello(manager.url)
+        worker = _connect_worker(manager.url)
         Job.model_validate_json(worker.recv(timeout=5))
         manager.stopping = True
         worker.close()
@@ -1557,10 +1565,10 @@ def test_manager_shutdown_closes_busy_and_idle_workers_promptly() -> None:
         listen_host="127.0.0.1", connect_host="127.0.0.1", manager_dir=None
     ) as manager:
         script = _submit_over(manager, RunLeaf(value=1))
-        busy = _hello(manager.url, worker="busy")
+        busy = _connect_worker(manager.url, worker="busy")
         Job.model_validate_json(busy.recv(timeout=5))
         # No job left, so this handler waits for one without touching the socket.
-        idle = _hello(manager.url, worker="idle")
+        idle = _connect_worker(manager.url, worker="idle")
 
     assert time.monotonic() - started < 5
     for connection in (script, busy, idle):
@@ -1584,7 +1592,7 @@ def test_manager_shutdown_forwards_the_cancel_of_a_script_that_just_left(
         listen_host="127.0.0.1", connect_host="127.0.0.1", manager_dir=None
     ) as manager:
         script = _submit_over(manager, RunLeaf(value=1))
-        worker = _hello(manager.url)
+        worker = _connect_worker(manager.url)
         Job.model_validate_json(worker.recv(timeout=5))
         script.send(CancelMessage().model_dump_json())
         script.close()
@@ -1701,10 +1709,10 @@ def test_run_completes_later_resource_stages_on_local_workers() -> None:
 def test_run_fails_when_local_worker_crashes(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    def crashing_worker_loop(**_: object) -> None:
+    def crashing_worker_loop(url: str) -> None:
         raise RuntimeError("worker boom")
 
-    monkeypatch.setattr(worker_loop_module, "worker_loop", crashing_worker_loop)
+    monkeypatch.setattr(manager_module, "worker_loop", crashing_worker_loop)
 
     with pytest.raises(
         RuntimeError, match="local worker thread crashed: RuntimeError: worker boom"
@@ -1822,64 +1830,23 @@ def test_server_message_adapter_discriminates_job_and_cancel() -> None:
 
 def test_worker_loop_raises_when_manager_is_unavailable() -> None:
     with pytest.raises(OSError):
-        worker_loop(
-            url="ws://127.0.0.1:1",
-            pool="cpu",
-            component="test-worker",
-            backend="test",
-        )
+        worker_loop("ws://127.0.0.1:1/workers/cpu/test-worker")
 
 
-def test_slurm_worker_takes_the_job_name_of_each_job_that_names_another(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    ran: list[tuple[str, ...]] = []
-    monkeypatch.setattr(slurm, "run", lambda *argv: ran.append(argv))
-    monkeypatch.setenv("SLURM_JOB_NAME", "a")
-    # The id of one task of each array is the array's, which names them all.
-    monkeypatch.setenv("SLURM_JOB_ID", "100")
-    jobs = [
-        _job(RunLeaf(value=value)).model_copy(update={"slurm_job_name": name})
-        for value, name in enumerate(["a", "b", "b", None, "a"])
-    ]
-
-    with _scripted_worker_server(jobs) as server:
-        worker_loop(
-            url=server.server_url,
-            pool="cpu",
-            component="100_1",
-            backend="test",
-        )
-        assert len(server.results) == len(jobs)
-
-    time.sleep(0.1)  # the renames are not waited for
-    assert sorted(ran) == [
-        ("scontrol", "update", "JobId=100_1", "JobName=a"),
-        ("scontrol", "update", "JobId=100_1", "JobName=b"),
-    ]
-
-
-def test_worker_with_its_own_log_notes_what_it_ran_there(
-    caplog: pytest.LogCaptureFixture,
-    tmp_path: Path,
+@pytest.mark.parametrize("pool", ["slurm:abc", "local:abc"])
+def test_only_a_slurm_worker_notes_what_it_ran_in_its_own_output(
+    caplog: pytest.LogCaptureFixture, pool: str
 ) -> None:
     leaf = BatchedRunLeaf(value=1)
     other_leaf = BatchedRunLeaf(value=2)
     job = _job(leaf, other_leaf)
-    worker_log = tmp_path / "logs" / "100_0.log"
 
     with _scripted_worker_server([job]) as server, _captured_furu_logs(caplog):
-        worker_loop(
-            url=server.server_url,
-            pool="cpu",
-            component="100_0",
-            backend="test",
-            worker_log=worker_log,
-        )
+        worker_loop(f"{server.server_url}/workers/{pool}/100_0")
 
         assert server.results == [JobCompletedResult()]
-        (hello,) = server.hellos
-        assert hello.log == worker_log
+        # All a worker says of itself: it sends nothing but its jobs' results.
+        assert server.paths == [f"/workers/{pool}/100_0"]
 
     assert (leaf.create(), other_leaf.create()) == (1, 2)
     worker_records = [
@@ -1891,7 +1858,7 @@ def test_worker_with_its_own_log_notes_what_it_ran_there(
         (logging.INFO, "serving exec e1", job.execution_log),
         (logging.INFO, f"running {leaf.object_id} ×2", job.folder),
         (logging.INFO, "manager closed the connection; exiting", None),
-    ]
+    ] * (pool == "slurm:abc")
 
 
 def test_worker_loop_does_not_swallow_keyboard_interrupt(
@@ -1904,20 +1871,9 @@ def test_worker_loop_does_not_swallow_keyboard_interrupt(
 
     with _scripted_worker_server([_job(RunLeaf(value=1))]) as server:
         with pytest.raises(KeyboardInterrupt):
-            worker_loop(
-                url=server.server_url,
-                pool="gpu",
-                component="test-worker",
-                backend="test",
-            )
+            worker_loop(f"{server.server_url}/workers/gpu/test-worker")
 
         assert server.results == []
-        (hello,) = server.hellos
-        assert (hello.pool, hello.worker, hello.backend) == (
-            "gpu",
-            "test-worker",
-            "test",
-        )
 
 
 def test_worker_loop_cancel_kills_running_job(tmp_path: Path) -> None:
@@ -1925,13 +1881,12 @@ def test_worker_loop_cancel_kills_running_job(tmp_path: Path) -> None:
     results: list[JobResult] = []
 
     def handler(connection: ServerConnection) -> None:
-        HelloMessage.model_validate_json(connection.recv(timeout=5))
         connection.send(_job(leaf).model_dump_json())
         connection.send(CancelMessage().model_dump_json())
         results.append(job_result_adapter.validate_json(connection.recv(timeout=10)))
 
     with _serve(handler) as url:
-        worker_loop(url=url, pool="cpu", component="test-worker", backend="test")
+        worker_loop(f"{url}/workers/cpu/test-worker")
 
     (result,) = results
     assert isinstance(result, JobFailedResult)
@@ -1946,13 +1901,12 @@ def test_worker_finishes_its_job_after_losing_the_manager_then_exits(
     leaf = GatedRunLeaf(value=1, release_file=str(release_file))
 
     def handler(connection: ServerConnection) -> None:
-        HelloMessage.model_validate_json(connection.recv(timeout=5))
         connection.send(_job(leaf).model_dump_json())
         connection.close()
         release_file.touch()
 
     with _serve(handler) as url, _captured_furu_logs(caplog):
-        worker_loop(url=url, pool="cpu", component="test-worker", backend="test")
+        worker_loop(f"{url}/workers/cpu/test-worker")
 
     assert leaf.done
     assert (

@@ -32,14 +32,6 @@ class WorkerBackend(Protocol):
         ...
 
 
-class WorkerPool(Protocol):
-    """A manager's running pool."""
-
-    def job_completed(self) -> None: ...
-
-    def stop(self) -> None: ...
-
-
 def can_run(backend: WorkerBackend, spec: Spec) -> bool:
     return (backend.accepts is None or backend.accepts(spec)) and spec.runs_on(
         backend.worker
