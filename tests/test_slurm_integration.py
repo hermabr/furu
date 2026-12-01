@@ -13,7 +13,7 @@ from slurm_objects import SlurmTaskKind, SlurmWorkloadTask
 
 import furu
 import furu.execution.run_on_workers as run_module
-import furu.worker.backends.slurm.pool as pool_module
+import furu.slurm_workers as workers_module
 from furu.execution.manager import Manager
 from furu.worker.backends.slurm.backend import SlurmWorkerBackend
 from furu.worker.backends.slurm.resources import SlurmResources
@@ -32,10 +32,12 @@ pytestmark = [
 ]
 
 
+# One pool runs job arrays and the other single jobs, so one squeue asks
+# about both kinds.
 @pytest.mark.parametrize(
     ("use_job_arrays", "mode"),
-    [(True, "array"), (False, "non-array")],
-    ids=["array", "non-array"],
+    [(True, "a-array"), (False, "b-array")],
+    ids=["a-array", "b-array"],
 )
 @pytest.mark.parametrize(
     ("scenario_name", "worker_idle_timeout", "expect_worker_restarts"),
@@ -73,7 +75,24 @@ def test_slurm_backend_runs_worker_job_end_to_end(
         scenario_id=scenario_id,
         duration_seconds=TASK_DURATION_SECONDS,
     )
-    monkeypatch.setattr(pool_module, "_POLL_INTERVAL_S", 0.1)
+    monkeypatch.setattr(workers_module, "_POLL_INTERVAL_S", 0.1)
+    a_backend = SlurmWorkerBackend(
+        max_workers=A_WORKER_COUNT,
+        resources=SlurmResources(partition="debug", cpus_per_worker=1),
+        idle_timeout_seconds=worker_idle_timeout,
+        use_job_arrays=use_job_arrays,
+    )
+    b_backend = SlurmWorkerBackend(
+        max_workers=B_WORKER_COUNT,
+        resources=SlurmResources(partition="debug", cpus_per_worker=2),
+        idle_timeout_seconds=worker_idle_timeout,
+        use_job_arrays=not use_job_arrays,
+    )
+    # Each pool's jobs are named after it.
+    a_name, b_name = (
+        "f-" + backend.pool_key.removeprefix("slurm:")
+        for backend in (a_backend, b_backend)
+    )
     with Manager.serve(
         listen_host="0.0.0.0",
         connect_host="127.0.0.1",
@@ -84,25 +103,7 @@ def test_slurm_backend_runs_worker_job_end_to_end(
             "_connect_to_manager",
             lambda: run_module.connect(manager.url, max_size=None),
         )
-        furu.build(
-            final_tasks,
-            on=[
-                SlurmWorkerBackend(
-                    max_workers=A_WORKER_COUNT,
-                    resources=SlurmResources(partition="debug", cpus_per_worker=1),
-                    job_name="furu-worker-a",
-                    idle_timeout_seconds=worker_idle_timeout,
-                    use_job_arrays=use_job_arrays,
-                ),
-                SlurmWorkerBackend(
-                    max_workers=B_WORKER_COUNT,
-                    resources=SlurmResources(partition="debug", cpus_per_worker=2),
-                    job_name="furu-worker-b",
-                    idle_timeout_seconds=worker_idle_timeout,
-                    use_job_arrays=use_job_arrays,
-                ),
-            ],
-        )
+        furu.build(final_tasks, on=[a_backend, b_backend])
 
     results = {task.task_id: task.load_existing() for task in all_tasks}
 
@@ -130,57 +131,39 @@ def test_slurm_backend_runs_worker_job_end_to_end(
         assert _str(result["task_id"]) == task.task_id
         assert _str(result["kind"]) == task.kind
         assert _str(result["slurm_job_id"]).isdigit()
+        job_name = _str(result["slurm_job_name"])
+        cpus_per_task = _int(result["slurm_cpus_per_task"])
+        match task.kind:
+            case "a_only":
+                assert job_name == a_name
+                assert cpus_per_task == 1
+            case "b_only":
+                assert job_name == b_name
+                assert cpus_per_task == 2
+            case "shared":
+                assert job_name in {a_name, b_name}
+                assert cpus_per_task in {1, 2}
+
         array_job_id = _str_or_none(result["slurm_array_job_id"])
         array_task_id = _str_or_none(result["slurm_array_task_id"])
-        if use_job_arrays:
+        if (job_name == a_name) == use_job_arrays:
             assert array_job_id is not None and array_job_id.isdigit()
             assert array_task_id is not None and array_task_id.isdigit()
         else:
             assert array_job_id is None
             assert array_task_id is None
 
-        job_name = _str(result["slurm_job_name"])
-        cpus_per_task = _int(result["slurm_cpus_per_task"])
-        match task.kind:
-            case "a_only":
-                assert job_name == "furu-worker-a"
-                assert cpus_per_task == 1
-            case "b_only":
-                assert job_name == "furu-worker-b"
-                assert cpus_per_task == 2
-            case "shared":
-                assert job_name in {"furu-worker-a", "furu-worker-b"}
-                assert cpus_per_task in {1, 2}
+        if job_name == a_name:
+            a_worker_jobs.add(_worker_job_id(result))
+        elif job_name == b_name:
+            b_worker_jobs.add(_worker_job_id(result))
 
-        if job_name == "furu-worker-a":
-            a_worker_jobs.add(_worker_job_id(result, use_job_arrays=use_job_arrays))
-        elif job_name == "furu-worker-b":
-            b_worker_jobs.add(_worker_job_id(result, use_job_arrays=use_job_arrays))
-
-    root_b_jobs = _worker_jobs_for(
-        results,
-        prefixes=("b0", "s0"),
-        job_name="furu-worker-b",
-        use_job_arrays=use_job_arrays,
-    )
-    stage1_b_jobs = _worker_jobs_for(
-        results,
-        prefixes=("b1",),
-        job_name="furu-worker-b",
-        use_job_arrays=use_job_arrays,
-    )
+    root_b_jobs = _worker_jobs_for(results, prefixes=("b0", "s0"), job_name=b_name)
+    stage1_b_jobs = _worker_jobs_for(results, prefixes=("b1",), job_name=b_name)
     pre_b_gate_a_jobs = _worker_jobs_for(
-        results,
-        prefixes=("a0", "s0", "ag", "a1", "s1"),
-        job_name="furu-worker-a",
-        use_job_arrays=use_job_arrays,
+        results, prefixes=("a0", "s0", "ag", "a1", "s1"), job_name=a_name
     )
-    stage2_a_jobs = _worker_jobs_for(
-        results,
-        prefixes=("a2",),
-        job_name="furu-worker-a",
-        use_job_arrays=use_job_arrays,
-    )
+    stage2_a_jobs = _worker_jobs_for(results, prefixes=("a2",), job_name=a_name)
     if expect_worker_restarts:
         assert len(a_worker_jobs) > A_WORKER_COUNT
         assert len(b_worker_jobs) > B_WORKER_COUNT
@@ -190,10 +173,7 @@ def test_slurm_backend_runs_worker_job_end_to_end(
         assert stage1_b_jobs <= root_b_jobs
         assert stage2_a_jobs <= pre_b_gate_a_jobs
 
-    _assert_worker_jobs_are_no_longer_active(
-        a_worker_jobs | b_worker_jobs,
-        use_job_arrays=use_job_arrays,
-    )
+    _assert_worker_jobs_are_no_longer_active(a_worker_jobs | b_worker_jobs)
 
 
 def _build_workload(
@@ -345,35 +325,23 @@ def _worker_jobs_for(
     results: dict[str, dict[str, object]],
     *,
     prefixes: tuple[str, ...],
-    use_job_arrays: bool,
-    job_name: str | None = None,
+    job_name: str,
 ) -> set[str]:
     return {
-        _worker_job_id(result, use_job_arrays=use_job_arrays)
+        _worker_job_id(result)
         for task_id, result in results.items()
-        if task_id.startswith(prefixes)
-        and (job_name is None or result["slurm_job_name"] == job_name)
+        if task_id.startswith(prefixes) and result["slurm_job_name"] == job_name
     }
 
 
-def _worker_job_id(
-    result: dict[str, object],
-    *,
-    use_job_arrays: bool,
-) -> str:
-    if not use_job_arrays:
+def _worker_job_id(result: dict[str, object]) -> str:
+    if result["slurm_array_job_id"] is None:
         return _str(result["slurm_job_id"])
     return f"{_str(result['slurm_array_job_id'])}_{_str(result['slurm_array_task_id'])}"
 
 
-def _assert_worker_jobs_are_no_longer_active(
-    job_ids: set[str],
-    *,
-    use_job_arrays: bool,
-) -> None:
-    query_job_ids = (
-        {job_id.partition("_")[0] for job_id in job_ids} if use_job_arrays else job_ids
-    )
+def _assert_worker_jobs_are_no_longer_active(job_ids: set[str]) -> None:
+    query_job_ids = {job_id.partition("_")[0] for job_id in job_ids}
     # Workers exit once the manager closes their connection.
     deadline = time.monotonic() + 30
     while True:
@@ -383,7 +351,8 @@ def _assert_worker_jobs_are_no_longer_active(
                 "--noheader",
                 "--jobs",
                 ",".join(sorted(query_job_ids)),
-                *(("--array", "--format=%i") if use_job_arrays else ("--format=%A",)),
+                "--array",
+                "--format=%i",
             ],
             check=True,
             capture_output=True,

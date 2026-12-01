@@ -210,9 +210,6 @@ def _require_uv() -> None:
 # holds and write results to throwaway directories.
 _require_pushed_code: bool = True
 _submitted_repo_root: Path | None = None
-# What the worker that started this process says about it: how it runs
-# create() calls, and the output file of its Slurm job.
-_started_as: dict[str, str | None] = {"backend": "local", "output": None}
 
 
 def worker() -> dict[str, object]:
@@ -223,7 +220,6 @@ def worker() -> dict[str, object]:
         "gpus": list(_probe_accelerators()),
         "slurm_job": os.environ.get("SLURM_JOB_ID"),
         "pid": os.getpid(),
-        **_started_as,
     }
 
 

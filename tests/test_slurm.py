@@ -81,6 +81,7 @@ def test_a_command_runs_without_what_changes_its_output_or_its_cluster(
     )
     assert seen == {
         "argv": ("squeue", "-j", "123"),
+        "input": None,
         "check": True,
         "capture_output": True,
         "text": True,

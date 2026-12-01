@@ -1417,7 +1417,7 @@ def test_child_slot_retries_stale_code_in_a_fresh_child(
 ) -> None:
     results = [JobFailedResult(error="stale", stale_code=True), JobCompletedResult()]
     closed: list[bool] = []
-    slot = ChildSlot(worker="w", backend="local")
+    slot = ChildSlot(worker="w")
     monkeypatch.setattr(slot, "_run", lambda job, cancelled: results.pop(0))
     monkeypatch.setattr(slot, "close", lambda: closed.append(True))
 

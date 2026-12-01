@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import runpy
 import shutil
 import stat
 import subprocess
@@ -21,7 +22,8 @@ from websockets.sync.client import connect
 
 import furu
 import furu.execution.run_on_workers as run_module
-import furu.worker.backends.slurm.pool as pool_module
+import furu.slurm_workers as workers_module
+import furu.worker.loop as loop_module
 from furu.config import get_config
 from furu.execution.manager import Manager
 from furu.provenance import (
@@ -31,41 +33,30 @@ from furu.provenance import (
     SubmitProvenance,
 )
 from furu.resources import Worker
+from furu.slurm_workers import SlurmWorkers
 from furu.snapshot import CodeLocation
-from furu.worker import _cli
 from furu.worker.backends.slurm.backend import SlurmExport, SlurmWorkerBackend
-from furu.worker.backends.slurm.pool import SlurmWorkerPool
 from furu.worker.backends.slurm.resources import (
     MemoryPerCpu,
     MemoryPerGpu,
     MemoryPerNode,
     SlurmResources,
 )
-from furu.worker.messages import (
-    ErrorMessage,
-    SlurmPool,
-    WarningMessage,
-)
+from furu.worker.messages import ErrorMessage, WarningMessage
 
 _URL = "ws://furu:secret-token@manager.cluster:1234"
 
 
 @dataclass
 class _StubManager:
-    """Stands in for the Manager a pool asks for demand and reports to."""
+    """Stands in for the Manager that Slurm workers ask for demand and report to."""
 
     demand_of: Callable[[], int] | int = 0
-    asked_of: list[SlurmPool] = field(
-        default_factory=lambda: [_slurm_backend(max_workers=99).pool()]
-    )
     url: str = _URL
     notes: list[WarningMessage | ErrorMessage] = field(default_factory=list)
 
     def demand(self, key: str) -> int:
         return self.demand_of if isinstance(self.demand_of, int) else self.demand_of()
-
-    def asked(self, key: str) -> list[SlurmPool]:
-        return self.asked_of
 
     def notify(self, key: str, message: WarningMessage | ErrorMessage) -> None:
         self.notes.append(message)
@@ -79,13 +70,15 @@ def _slurm_backend(**overrides: Any) -> SlurmWorkerBackend:
     return SlurmWorkerBackend(**{**fields, **overrides})
 
 
-def _pool(
+def _workers(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     manager: _StubManager,
+    *backends: SlurmWorkerBackend,
     **overrides: Any,
-) -> SlurmWorkerPool:
-    """A pool whose scale loop never runs on its own; tests call _scale_once."""
+) -> SlurmWorkers:
+    """Workers of ``backends``, or of one backend with ``overrides``, whose
+    loop never runs on its own; tests call _tick."""
 
     class NoopThread:
         def __init__(self, *, target: object, name: str) -> None:
@@ -98,71 +91,51 @@ def _pool(
             pass
 
     monkeypatch.setattr(
-        pool_module,
+        workers_module,
         "threading",
         SimpleNamespace(Thread=NoopThread, Event=threading.Event),
     )
-    backend = _slurm_backend(**overrides)
-    return SlurmWorkerPool(
-        manager=cast(Any, manager),
-        key=backend.pool_key,
-        definition=backend.pool(),
-        directory=tmp_path / "workers" / "slurm-x",
-    )
+    workers = SlurmWorkers(cast(Any, manager), tmp_path / "workers")
+    for backend in backends or (_slurm_backend(**overrides),):
+        workers.add(backend.pool_key, backend.pool())
+    return workers
 
 
 @pytest.fixture
 def clock(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[float]]:
-    """The pool's monotonic clock, set by assigning ``clock[0]``."""
+    """The workers' monotonic clock, set by assigning ``clock[0]``."""
     now = [0.0]
-    monkeypatch.setattr(pool_module, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    monkeypatch.setattr(
+        workers_module, "time", SimpleNamespace(monotonic=lambda: now[0])
+    )
     yield now
 
 
+def _sbatches(record_file: Path) -> list[dict[str, Any]]:
+    return [r for r in _read_records(record_file) if r["executable"] == "sbatch"]
+
+
 def _sbatch_argvs(record_file: Path) -> list[list[str]]:
-    return [
-        r["argv"] for r in _read_records(record_file) if r["executable"] == "sbatch"
-    ]
+    return [r["argv"] for r in _sbatches(record_file)]
 
 
-# --- worker CLI ------------------------------------------------------------------
+def _executables(record_file: Path) -> list[str]:
+    return [r["executable"] for r in _read_records(record_file)]
 
 
-_CLI_ARGS = {
-    "--pool": "slurm:abc",
-    "--component": "100_3",
-    "--log": "/logs/100_3.log",
-}
+# --- worker entry point ------------------------------------------------------------
 
 
-def test_worker_cli_passes_arguments_and_reads_the_url_from_the_environment(
+def test_worker_takes_no_arguments_and_reads_the_url_from_the_environment(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    calls: list[dict[str, object]] = []
-    monkeypatch.setattr(_cli, "worker_loop", lambda **kwargs: calls.append(kwargs))
-    monkeypatch.setenv(_cli.MANAGER_URL_ENV_VAR, _URL)
+    calls: list[str] = []
+    monkeypatch.setattr(loop_module, "worker_loop", calls.append)
+    monkeypatch.setenv(loop_module.MANAGER_URL_ENV_VAR, f"{_URL}/workers/slurm:abc/1")
 
-    assert _cli.main([arg for item in _CLI_ARGS.items() for arg in item]) == 0
+    runpy.run_path(str(Path(loop_module.__file__).with_name("__main__.py")))
 
-    assert calls == [
-        {
-            "url": _URL,
-            "pool": "slurm:abc",
-            "component": "100_3",
-            "backend": "slurm",
-            "worker_log": Path("/logs/100_3.log"),
-        }
-    ]
-
-
-@pytest.mark.parametrize("missing", list(_CLI_ARGS))
-def test_worker_cli_requires_every_argument(
-    monkeypatch: pytest.MonkeyPatch, missing: str
-) -> None:
-    monkeypatch.setattr(_cli, "worker_loop", lambda **kwargs: None)
-    argv = [arg for item in _CLI_ARGS.items() if item[0] != missing for arg in item]
-    with pytest.raises(SystemExit):
-        _cli.main(argv)
+    assert calls == [f"{_URL}/workers/slurm:abc/1"]
 
 
 # --- backend -----------------------------------------------------------------------
@@ -193,12 +166,11 @@ def test_slurm_backend_export_option_controls_sbatch_args(
     assert [arg for arg in sbatch_args if arg.startswith("--export")] == expected_args
 
 
-def test_slurm_pool_key_ignores_size_job_name_and_idle_timeout() -> None:
+def test_slurm_pool_key_ignores_size_and_idle_timeout() -> None:
     key = _slurm_backend().pool_key
 
     assert key.startswith("slurm:")
-    assert _slurm_backend(max_workers=9).pool_key == key
-    assert _slurm_backend(job_name="x", idle_timeout_seconds=5.0).pool_key == key
+    assert _slurm_backend(max_workers=9, idle_timeout_seconds=5.0).pool_key == key
 
 
 @pytest.mark.parametrize(
@@ -326,17 +298,14 @@ def test_prepare_snapshot_builds_the_extracted_commits_venv(
     assert uv_commands == [["uv", "sync", "--frozen", "--project", str(code_dir)]]
 
 
-# --- pool --------------------------------------------------------------------------
+# --- Slurm workers -----------------------------------------------------------------
 
 
-def test_slurm_pool_submits_workers_that_run_the_managers_furu(
+def test_slurm_workers_pipe_a_script_that_runs_the_managers_furu(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     record_file, _active_file = _install_fake_slurm(tmp_path, monkeypatch)
-    pool = _pool(
-        tmp_path,
-        monkeypatch,
-        _StubManager(2),
+    backend = _slurm_backend(
         resources=SlurmResources(
             partition="debug",
             cpus_per_worker=4,
@@ -346,18 +315,19 @@ def test_slurm_pool_submits_workers_that_run_the_managers_furu(
         ),
         pre_worker_commands=('echo "Hello" > /tmp/hey',),
     )
-    pool._scale_once()
+    workers = _workers(tmp_path, monkeypatch, _StubManager(2), backend)
+    workers._tick()
 
-    assert pool._job_ids == ["100_0", "100_1"]
-    worker_dir = tmp_path / "workers" / "slurm-x"
-    (argv,) = _sbatch_argvs(record_file)
+    assert workers._jobs() == ["100_0", "100_1"]
+    worker_dir = tmp_path / "workers"
+    ((argv, script),) = [(r["argv"], r["stdin"]) for r in _sbatches(record_file)]
     assert argv[:2] == ["--parsable", "--array=0-1"]
     assert f"--chdir={worker_dir}" in argv
     # One file per worker, named like the worker: stdout and stderr merged.
-    assert f"--output={worker_dir / 'logs' / '%A_%a.log'}" in argv
+    assert f"--output={worker_dir / '%A_%a.log'}" in argv
     assert not any(arg.startswith(("--error", "--export", "--wrap")) for arg in argv)
     for arg in (
-        "--job-name=furu-worker",
+        f"--job-name=f-{backend.pool_key.removeprefix('slurm:')}",
         "--partition=debug",
         "--nodes=1",
         "--cpus-per-task=4",
@@ -366,20 +336,15 @@ def test_slurm_pool_submits_workers_that_run_the_managers_furu(
         "--exclusive",
     ):
         assert arg in argv
-    assert "secret-token" not in record_file.read_text()
+    # The script goes to sbatch on stdin, with the token in its environment.
+    assert argv[-1] == "--exclusive"
+    assert "secret-token" not in json.dumps(argv)
+    assert list(worker_dir.iterdir()) == []
 
-    script_path = Path(argv[-1])
-    assert script_path == worker_dir / "worker.sh"
-    assert stat.S_IMODE(script_path.stat().st_mode) == 0o700
-    script = script_path.read_text()
-    exec_at = script.index(f"exec {sys.executable} -m furu.worker._cli")
-    assert script.index('echo "Hello" > /tmp/hey') < exec_at
-    assert script.index("unset VIRTUAL_ENV") < exec_at
-    assert f"export {_cli.MANAGER_URL_ENV_VAR}={_URL}" in script
-    assert script.count("secret-token") == 1  # in the environment, not argv
-    assert f"--pool {pool._key}" in script
-    assert '--component "${component}"' in script
-    assert f'--log {worker_dir / "logs"}/"${{component}}.log"\n' in script
+    assert script.startswith("#!/bin/bash\nset -euo pipefail\n")
+    assert script.endswith(f"exec {sys.executable} -m furu.worker\n")
+    assert script.index('echo "Hello" > /tmp/hey') < script.index("unset VIRTUAL_ENV")
+    assert script.count("secret-token") == 1
 
 
 @pytest.mark.skipif(shutil.which("bash") is None, reason="requires bash")
@@ -398,24 +363,25 @@ def test_slurm_pool_submits_workers_that_run_the_managers_furu(
         ),
     ],
 )
-def test_slurm_worker_is_named_after_its_job(
+def test_slurm_worker_connects_as_its_pool_and_job(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     use_job_arrays: bool,
     environment: dict[str, str],
     expected: str,
 ) -> None:
-    pool = _pool(tmp_path, monkeypatch, _StubManager(), use_job_arrays=use_job_arrays)
-    (component_line,) = [
+    backend = _slurm_backend(use_job_arrays=use_job_arrays)
+    workers = _workers(tmp_path, monkeypatch, _StubManager(), backend)
+    (export,) = [
         line
-        for line in pool._script_path.read_text().splitlines()
-        if line.startswith("component=")
+        for line in workers.pools[backend.pool_key].script.splitlines()
+        if line.startswith("export ")
     ]
     result = subprocess.run(
         [
             "bash",
             "-c",
-            f'set -euo pipefail\n{component_line}\nprintf "%s" "$component"',
+            f'set -euo pipefail\n{export}\nprintf "%s" "$_FURU_MANAGER_URL"',
         ],
         env={**os.environ, **environment},
         capture_output=True,
@@ -423,134 +389,156 @@ def test_slurm_worker_is_named_after_its_job(
         check=True,
     )
 
-    assert result.stdout == expected
+    assert result.stdout == f"{_URL}/workers/{backend.pool_key}/{expected}"
 
 
-def test_slurm_pool_tracks_job_array_tasks(
+def test_slurm_workers_ask_squeue_once_and_sacct_only_for_jobs_that_left_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    record_file, active_file = _install_fake_slurm(tmp_path, monkeypatch)
+    arrays = _slurm_backend()
+    plain = _slurm_backend(use_job_arrays=False)
+    workers = _workers(tmp_path, monkeypatch, _StubManager(2), arrays, plain)
+    workers._tick()
+    assert workers.pools[arrays.pool_key].jobs == ["100_0", "100_1"]
+    assert workers.pools[plain.pool_key].jobs == ["101", "102"]
+
+    record_file.write_text("")
+    workers._tick()
+    assert _read_records(record_file) == [
+        {
+            "executable": "squeue",
+            "argv": [
+                *("--noheader", "--jobs", "100,101,102"),
+                *("--array", "--format=%i %T"),
+            ],
+        }
+    ]
+
+    record_file.write_text("")
+    active_file.write_text("100_0\n100_1 COMPLETED\n101\n102 FAILED\n")
+    workers._tick()
+    assert _executables(record_file) == ["squeue", "sacct", "sbatch", "sbatch"]
+    (sacct,) = [r for r in _read_records(record_file) if r["executable"] == "sacct"]
+    assert sacct["argv"][-2:] == ["-j", "100,102"]
+    assert workers.pools[arrays.pool_key].jobs == ["100_0", "103_0"]
+    assert workers.pools[plain.pool_key].jobs == ["101", "104"]
+
+
+def test_slurm_workers_track_job_array_tasks(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _record_file, active_file = _install_fake_slurm(tmp_path, monkeypatch)
-    pool = _pool(tmp_path, monkeypatch, _StubManager(3), max_workers=3)
-    pool._scale_once()
+    workers = _workers(tmp_path, monkeypatch, _StubManager(3), max_workers=3)
+    workers._tick()
 
-    assert pool._job_ids == ["100_0", "100_1", "100_2"]
-    assert pool._active_job_states() == {
+    assert workers._jobs() == ["100_0", "100_1", "100_2"]
+    assert workers._states() == {
         "100_0": "RUNNING",
         "100_1": "RUNNING",
         "100_2": "RUNNING",
     }
     active_file.write_text("100_0\n100_1 FAILED\n100_2\n")
-    assert pool._task_states() == {
+    assert workers._states() == {
         "100_0": "RUNNING",
         "100_1": "FAILED",
         "100_2": "RUNNING",
     }
 
 
-def test_slurm_pool_ignores_untracked_array_siblings_from_sacct(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
+def test_slurm_workers_ignore_untracked_array_siblings_from_sacct(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _record_file, active_file = _install_fake_slurm(tmp_path, monkeypatch)
-    pool = _pool(tmp_path, monkeypatch, _StubManager(3), max_workers=3)
-    pool._scale_once()
-    pool._job_ids[:] = ["100_1"]
+    workers = _workers(tmp_path, monkeypatch, _StubManager(3), max_workers=3)
+    workers._tick()
     active_file.write_text(
         "100 COMPLETED\n"
         "100_[0-2] COMPLETED\n"
         "100_0 COMPLETED\n"
         "100_0.batch COMPLETED\n"
-        "100_1 RUNNING\n"
+        "100_1 COMPLETED\n"
         "100_2 COMPLETED\n"
         "100_2.batch COMPLETED\n"
     )
 
-    furu_logger = furu.get_logger()
-    furu_logger.addHandler(caplog.handler)
-    try:
-        assert pool._task_states() == {"100_1": "RUNNING"}
-    finally:
-        furu_logger.removeHandler(caplog.handler)
-    assert not any("unexpected slurm job id" in message for message in caplog.messages)
+    assert workers._accounted(["100_1"]) == {"100_1": "COMPLETED"}
 
 
-def test_slurm_pool_replaces_vanished_array_workers_as_one_array(
+def test_slurm_workers_replace_vanished_array_workers_as_one_array(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     record_file, active_file = _install_fake_slurm(tmp_path, monkeypatch)
-    pool = _pool(tmp_path, monkeypatch, _StubManager(3), max_workers=3)
-    pool._scale_once()
-    assert pool._job_ids == ["100_0", "100_1", "100_2"]
+    workers = _workers(tmp_path, monkeypatch, _StubManager(3), max_workers=3)
+    workers._tick()
+    assert workers._jobs() == ["100_0", "100_1", "100_2"]
 
     active_file.write_text("100_0\n100_1 COMPLETED\n100_2 COMPLETED\n")
-    pool._scale_once()
+    workers._tick()
 
-    assert pool._job_ids == ["100_0", "101_0", "101_1"]
+    assert workers._jobs() == ["100_0", "101_0", "101_1"]
     assert [
         [arg for arg in argv if arg.startswith("--array")]
         for argv in _sbatch_argvs(record_file)
     ] == [["--array=0-2"], ["--array=0-1"]]
 
 
-def test_slurm_pool_keeps_preempted_and_requeued_array_workers(
+def test_slurm_workers_keep_preempted_and_requeued_array_workers(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     record_file, _active_file = _install_fake_slurm(tmp_path, monkeypatch)
     manager = _StubManager(3)
-    pool = _pool(tmp_path, monkeypatch, manager, max_workers=3)
-    pool._scale_once()
+    workers = _workers(tmp_path, monkeypatch, manager, max_workers=3)
+    workers._tick()
     monkeypatch.setattr(
-        type(pool), "_active_job_states", lambda self: {"100_0": "RUNNING"}
-    )
-    monkeypatch.setattr(
-        type(pool),
-        "_task_states",
+        SlurmWorkers,
+        "_states",
         lambda self: {"100_0": "RUNNING", "100_1": "PREEMPTED", "100_2": "REQUEUED"},
     )
-    pool._scale_once()
+    workers._tick()
 
-    assert pool._job_ids == ["100_0", "100_1", "100_2"]
+    assert workers._jobs() == ["100_0", "100_1", "100_2"]
     assert manager.notes == []
     assert len(_sbatch_argvs(record_file)) == 1
 
 
-def test_slurm_pool_keeps_every_worker_while_squeue_is_unavailable(
+def test_slurm_workers_keep_every_worker_while_squeue_is_unavailable(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     record_file, active_file = _install_fake_slurm(tmp_path, monkeypatch)
     manager = _StubManager(3)
-    pool = _pool(tmp_path, monkeypatch, manager, max_workers=3)
-    pool._scale_once()
+    workers = _workers(tmp_path, monkeypatch, manager, max_workers=3)
+    workers._tick()
 
     # sacct reports still-queued array tasks as one grouped row, which gives
     # the tasks no individual state; that must not look like an exit.
     active_file.write_text("100_[0-1] PENDING\n100_2 FAILED\n")
 
-    def squeue(self: object) -> dict[str, str]:
-        pool._stop_event.set()
+    def squeue(self: object, jobs: list[str]) -> dict[str, str]:
+        workers._stop_event.set()
         raise subprocess.TimeoutExpired("squeue", 60.0)
 
-    monkeypatch.setattr(type(pool), "_active_job_states", squeue)
-    pool._scale_loop()
+    monkeypatch.setattr(SlurmWorkers, "_queued", squeue)
+    workers._loop()
 
-    assert pool._job_ids == ["100_0", "100_1", "100_2"]
+    assert workers._jobs() == ["100_0", "100_1", "100_2"]
     assert manager.notes == []
     assert len(_sbatch_argvs(record_file)) == 1
 
 
-def test_slurm_pool_health_tracks_sacct_jobs(
+def test_slurm_workers_ask_sacct_why_a_job_left_the_queue(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     record_file, active_file = _install_fake_slurm(tmp_path, monkeypatch)
-    pool = _pool(tmp_path, monkeypatch, _StubManager(2), use_job_arrays=False)
-    pool._scale_once()
+    workers = _workers(tmp_path, monkeypatch, _StubManager(2), use_job_arrays=False)
+    workers._tick()
 
-    assert pool._task_states() == {"100": "RUNNING", "101": "RUNNING"}
+    assert workers._states() == {"100": "RUNNING", "101": "RUNNING"}
+    assert "sacct" not in _executables(record_file)
 
     active_file.write_text("100\n100.batch COMPLETED\n101 FAILED\n101.extern FAILED\n")
 
-    assert pool._task_states() == {"100": "RUNNING", "101": "FAILED"}
+    assert workers._states() == {"100": "RUNNING", "101": "FAILED"}
     sacct_records = [
         record
         for record in _read_records(record_file)
@@ -563,16 +551,16 @@ def test_slurm_pool_health_tracks_sacct_jobs(
         "JobID,State",
         "--parsable2",
         "-j",
-        "100,101",
+        "101",
     ]
 
 
-def test_slurm_pool_follows_demand_up_to_what_it_asks(
+def test_slurm_workers_follow_demand_up_to_what_it_asks(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     record_file, _active_file = _install_fake_slurm(tmp_path, monkeypatch)
     demands = iter([0, 2, 3, 3])
-    pool = _pool(
+    workers = _workers(
         tmp_path,
         monkeypatch,
         _StubManager(lambda: next(demands)),
@@ -580,114 +568,99 @@ def test_slurm_pool_follows_demand_up_to_what_it_asks(
         use_job_arrays=False,
     )
 
-    pool._scale_once()
-    assert pool._job_ids == []
-    pool._scale_once()
-    assert pool._job_ids == ["100", "101"]
-    pool._scale_once()
-    assert pool._job_ids == ["100", "101", "102"]
-    pool._scale_once()
-    assert pool._job_ids == ["100", "101", "102"]
+    workers._tick()
+    assert workers._jobs() == []
+    workers._tick()
+    assert workers._jobs() == ["100", "101"]
+    workers._tick()
+    assert workers._jobs() == ["100", "101", "102"]
+    workers._tick()
+    assert workers._jobs() == ["100", "101", "102"]
     assert len(_sbatch_argvs(record_file)) == 3
 
 
-def test_slurm_pool_names_new_workers_as_the_newest_script_that_shares_it(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    record_file, _active_file = _install_fake_slurm(tmp_path, monkeypatch)
-    asked = [_slurm_backend(job_name=name).pool() for name in ("a", "b")]
-    manager = _StubManager(3, asked)
-    pool = _pool(tmp_path, monkeypatch, manager)
-
-    pool._scale_once()
-    # No script is left that shares the pool: no worker is started.
-    manager.demand_of, manager.asked_of = 5, []
-    pool._scale_once()
-
-    (argv,) = _sbatch_argvs(record_file)
-    assert "--job-name=b" in argv and "--array=0-2" in argv
-
-
-def test_slurm_pool_replaces_workers_that_exit_without_failing(
+def test_slurm_workers_replace_workers_that_exit_without_failing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     record_file, active_file = _install_fake_slurm(tmp_path, monkeypatch)
     manager = _StubManager(3)
-    pool = _pool(tmp_path, monkeypatch, manager, max_workers=3, use_job_arrays=False)
-    pool._scale_once()
-    assert pool._job_ids == ["100", "101", "102"]
+    workers = _workers(
+        tmp_path, monkeypatch, manager, max_workers=3, use_job_arrays=False
+    )
+    workers._tick()
+    assert workers._jobs() == ["100", "101", "102"]
 
     active_file.write_text("100\n101\n102 COMPLETED\n")
-    pool._scale_once()
+    workers._tick()
 
-    assert pool._job_ids == ["100", "101", "103"]
+    assert workers._jobs() == ["100", "101", "103"]
     assert len(_sbatch_argvs(record_file)) == 4
     assert manager.notes == []
 
 
 @pytest.mark.parametrize("use_job_arrays", [False, True])
-def test_slurm_pool_cancels_newest_queued_workers_when_demand_drops(
+def test_slurm_workers_cancel_newest_queued_workers_when_demand_drops(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, use_job_arrays: bool
 ) -> None:
     record_file, active_file = _install_fake_slurm(tmp_path, monkeypatch)
     demands = iter([2, 3, 1])
-    pool = _pool(
+    workers = _workers(
         tmp_path,
         monkeypatch,
         _StubManager(lambda: next(demands)),
         max_workers=3,
         use_job_arrays=use_job_arrays,
     )
-    pool._scale_once()
-    pool._scale_once()
+    workers._tick()
+    workers._tick()
     if use_job_arrays:
-        assert pool._job_ids == ["100_0", "100_1", "101_0"]
-        # Slurm holds still-queued array tasks in aggregate bracket form; sacct
-        # reports them that way while squeue --array expands them per task.
+        assert workers._jobs() == ["100_0", "100_1", "101_0"]
+        # Slurm holds still-queued array tasks in aggregate bracket form;
+        # squeue --array expands them per task.
         active_file.write_text("100_0\n100_[1] PENDING\n101_[0] PENDING\n")
     else:
-        assert pool._job_ids == ["100", "101", "102"]
+        assert workers._jobs() == ["100", "101", "102"]
         active_file.write_text("100 RUNNING\n101 PENDING\n102 PENDING\n")
 
-    pool._scale_once()
+    workers._tick()
 
     first, second, third = (
         ["100_0", "100_1", "101_0"] if use_job_arrays else ["100", "101", "102"]
     )
-    assert pool._job_ids == [first]
+    assert workers._jobs() == [first]
     assert _read_records(record_file)[-1] == {
         "executable": "scancel",
         "argv": [third, second],
     }
 
 
-def test_slurm_pool_never_cancels_running_workers(
+def test_slurm_workers_never_cancel_running_workers(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     record_file, _active_file = _install_fake_slurm(tmp_path, monkeypatch)
     demands = iter([2, 0])
-    pool = _pool(
+    workers = _workers(
         tmp_path,
         monkeypatch,
         _StubManager(lambda: next(demands)),
         use_job_arrays=False,
     )
-    pool._scale_once()
-    pool._scale_once()
+    workers._tick()
+    workers._tick()
 
-    assert pool._job_ids == ["100", "101"]
-    assert not any(r["executable"] == "scancel" for r in _read_records(record_file))
+    assert workers._jobs() == ["100", "101"]
+    assert "scancel" not in _executables(record_file)
 
 
-def test_slurm_pool_stop_cancels_only_queued_workers(
+def test_slurm_workers_stop_cancels_only_queued_workers(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     record_file, active_file = _install_fake_slurm(tmp_path, monkeypatch)
-    pool = _pool(tmp_path, monkeypatch, _StubManager(2), use_job_arrays=False)
-    pool._scale_once()
+    workers = _workers(tmp_path, monkeypatch, _StubManager(2), use_job_arrays=False)
+    workers._tick()
     active_file.write_text("100 RUNNING\n101 PENDING\n")
 
-    pool.stop()
+    workers.stop()
 
     assert _read_records(record_file)[-1] == {"executable": "scancel", "argv": ["101"]}
     assert active_file.read_text() == "100 RUNNING\n"
@@ -698,55 +671,57 @@ def test_failing_slurm_pool_warns_and_replaces_one_worker_per_minute(
 ) -> None:
     record_file, active_file = _install_fake_slurm(tmp_path, monkeypatch)
     manager = _StubManager(2)
-    pool = _pool(tmp_path, monkeypatch, manager, use_job_arrays=False)
-    pool._scale_once()
+    backend = _slurm_backend(use_job_arrays=False)
+    workers = _workers(tmp_path, monkeypatch, manager, backend)
+    workers._tick()
 
     clock[0] = 10.0
     active_file.write_text("100 OUT_OF_MEMORY\n101 CANCELLED by 12345\n")
-    pool._scale_once()
+    workers._tick()
 
-    log_dir = tmp_path / "workers" / "slurm-x" / "logs"
+    log_dir = tmp_path / "workers"
     assert manager.notes == [
         WarningMessage(
             reason=f"slurm worker 100 OUT_OF_MEMORY → {log_dir / '100.log'}"
         ),
         WarningMessage(reason=f"slurm worker 101 CANCELLED → {log_dir / '101.log'}"),
     ]
-    assert pool._job_ids == ["102"]  # the first replacement goes at once
+    assert workers._jobs() == ["102"]  # the first replacement goes at once
 
     active_file.write_text("102\n")
     clock[0] = 20.0
-    pool._scale_once()
-    assert pool._job_ids == ["102"]  # the next waits a minute
+    workers._tick()
+    assert workers._jobs() == ["102"]  # the next waits a minute
     clock[0] = 70.0
-    pool._scale_once()
-    assert pool._job_ids == ["102", "103"]
+    workers._tick()
+    assert workers._jobs() == ["102", "103"]
 
     active_file.write_text("102\n103 FAILED\n")
     clock[0] = 80.0
-    pool._scale_once()
-    assert pool._job_ids == ["102"]
+    workers._tick()
+    assert workers._jobs() == ["102"]
     # A completed job ends the streak; the pool fills up at once.
-    pool.job_completed()
-    pool._scale_once()
-    assert pool._job_ids == ["102", "104"]
+    workers.job_completed(backend.pool_key)
+    workers._tick()
+    assert workers._jobs() == ["102", "104"]
     assert len(_sbatch_argvs(record_file)) == 5
 
 
 def test_slurm_pool_is_broken_after_many_failures_over_a_long_time(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, clock: list[float]
 ) -> None:
-    monkeypatch.setattr(pool_module, "_BROKEN_AFTER_FAILURES", 1)
-    monkeypatch.setattr(pool_module, "_BROKEN_AFTER_S", 100.0)
+    monkeypatch.setattr(workers_module, "_BROKEN_AFTER_FAILURES", 1)
+    monkeypatch.setattr(workers_module, "_BROKEN_AFTER_S", 100.0)
     _record_file, active_file = _install_fake_slurm(tmp_path, monkeypatch)
     manager = _StubManager(1)
-    pool = _pool(tmp_path, monkeypatch, manager, max_workers=1, use_job_arrays=False)
-    pool._scale_once()
+    backend = _slurm_backend(max_workers=1, use_job_arrays=False)
+    workers = _workers(tmp_path, monkeypatch, manager, backend)
+    workers._tick()
 
     for failed, now in (("100", 10.0), ("101", 80.0), ("102", 150.0)):
         clock[0] = now
         active_file.write_text(f"{failed} FAILED\n")
-        pool._scale_once()  # each failure is replaced: a minute has passed
+        workers._tick()  # each failure is replaced: a minute has passed
 
     # Two failures in 70 s are not enough; the third, 140 s in, is.
     assert [type(note) for note in manager.notes] == [
@@ -759,42 +734,42 @@ def test_slurm_pool_is_broken_after_many_failures_over_a_long_time(
         "slurm pool is broken: 3 workers failed over 2m20s without a job "
         "completing: 100 FAILED, 101 FAILED, 102 FAILED"
     )
-    assert pool._streak == []
+    assert workers.pools[backend.pool_key].streak == []
 
 
-def test_slurm_pool_retries_an_sbatch_timeout_without_failing_scripts(
+def test_slurm_workers_retry_an_sbatch_timeout_without_failing_scripts(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     manager = _StubManager(1)
-    pool = _pool(tmp_path, monkeypatch, manager)
+    workers = _workers(tmp_path, monkeypatch, manager)
 
     def run(argv: list[str], **_: object) -> subprocess.CompletedProcess[str]:
-        pool._stop_event.set()
+        workers._stop_event.set()
         raise subprocess.TimeoutExpired(argv, 60.0)
 
-    monkeypatch.setattr(pool_module.subprocess, "run", run)
-    pool._scale_loop()
+    monkeypatch.setattr(subprocess, "run", run)
+    workers._loop()
 
     assert manager.notes == []
-    assert pool._job_ids == []
+    assert workers._jobs() == []
 
 
-def test_slurm_pool_keeps_scaling_after_a_scale_tick_fails(
+def test_slurm_workers_keep_scaling_after_a_pool_fails_a_tick(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(pool_module, "_POLL_INTERVAL_S", 0.0)
+    monkeypatch.setattr(workers_module, "_POLL_INTERVAL_S", 0.0)
     manager = _StubManager()
-    pool = _pool(tmp_path, monkeypatch, manager)
+    workers = _workers(tmp_path, monkeypatch, manager)
     ticks: list[int] = []
 
-    def scale_once() -> None:
+    def scale(key: str, pool: object, states: dict[str, str]) -> None:
         ticks.append(len(ticks))
         if len(ticks) == 1:
             raise RuntimeError("boom")
-        pool._stop_event.set()
+        workers._stop_event.set()
 
-    monkeypatch.setattr(pool, "_scale_once", scale_once)
-    pool._scale_loop()
+    monkeypatch.setattr(workers, "_scale", scale)
+    workers._loop()
 
     assert ticks == [0, 1]
     assert manager.notes == [
@@ -824,7 +799,7 @@ def test_create_on_slurm_goes_through_the_manager_to_a_worker(
         idle_timeout_seconds=30.0,
     )
     leaf = SlurmEndToEndLeaf(value=7)
-    worker_dir = tmp_path / "manager" / "workers" / backend.pool_key.replace(":", "-")
+    worker_dir = tmp_path / "manager" / "workers"
 
     with Manager.serve(
         listen_host="127.0.0.1",
@@ -837,12 +812,12 @@ def test_create_on_slurm_goes_through_the_manager_to_a_worker(
             lambda: connect(manager.url, max_size=None),
         )
         assert furu.create(leaf, on=[backend]) == "7:100"
-        # A script that names its workers differently shares the pool: the
+        # A script that waits less for idle workers shares the pool: the
         # worker that waits takes its job.
-        other = replace(backend, job_name="other", idle_timeout_seconds=0.2)
+        other = replace(backend, idle_timeout_seconds=0.2)
         assert furu.create(SlurmEndToEndLeaf(value=8), on=[other]) == "8:100"
         # The worker now waits as that script asked, then the manager ends it.
-        log = worker_dir / "logs" / "100_0.log"
+        log = worker_dir / "100_0.log"
         deadline = time.monotonic() + 30
         while "manager closed the connection; exiting" not in log.read_text():
             assert time.monotonic() < deadline
@@ -851,8 +826,7 @@ def test_create_on_slurm_goes_through_the_manager_to_a_worker(
     (argv,) = _sbatch_argvs(record_file)
     assert argv[:2] == ["--parsable", "--array=0-0"]
     assert f"--chdir={worker_dir}" in argv
-    assert "--job-name=furu-worker" in argv
-    assert argv[-1] == str(worker_dir / "worker.sh")
+    assert f"--job-name=f-{backend.pool_key.removeprefix('slurm:')}" in argv
 
 
 # --- fake Slurm ----------------------------------------------------------------------
@@ -889,13 +863,11 @@ def _install_fake_slurm(
         active_file = os.environ["FURU_FAKE_SLURM_ACTIVE_FILE"]
         counter_file = os.environ["FURU_FAKE_SLURM_COUNTER_FILE"]
 
+        script = sys.stdin.read()
         with open(record_file, "a", encoding="utf-8") as file:
             file.write(
                 json.dumps(
-                    {
-                        "executable": "sbatch",
-                        "argv": sys.argv[1:],
-                    }
+                    {"executable": "sbatch", "argv": sys.argv[1:], "stdin": script}
                 )
                 + "\\n"
             )
@@ -918,20 +890,18 @@ def _install_fake_slurm(
             # Start each worker for real, as Slurm would on a compute node.
             import subprocess
 
-            script = sys.argv[-1]
+            (output,) = [arg[9:] for arg in sys.argv if arg.startswith("--output=")]
             for task_id in task_ids:
                 env = dict(os.environ, SLURM_JOB_ID=str(job_id))
-                name = str(job_id)
                 if task_id is not None:
                     env.update(
                         SLURM_ARRAY_JOB_ID=str(job_id), SLURM_ARRAY_TASK_ID=str(task_id)
                     )
-                    name = f"{job_id}_{task_id}"
-                log = os.path.join(os.path.dirname(script), "logs", f"{name}.log")
+                log = output.replace("%A", str(job_id)).replace("%j", str(job_id))
                 subprocess.Popen(
-                    ["bash", script],
+                    ["bash", "-c", script],
                     env=env,
-                    stdout=open(log, "a"),
+                    stdout=open(log.replace("%a", str(task_id)), "a"),
                     stderr=subprocess.STDOUT,
                     start_new_session=True,
                 )
@@ -998,7 +968,8 @@ def _install_fake_slurm(
         with open(active_file, encoding="utf-8") as file:
             for line in file:
                 active_job, _, state = line.strip().partition(" ")
-                if active_job and not state.upper().startswith("CANCELLED"):
+                # Without --states, squeue lists only jobs still queued or running.
+                if active_job and state in ("", "PENDING", "RUNNING"):
                     active_jobs[active_job] = state or "RUNNING"
 
         for active_job, state in sorted(active_jobs.items()):
