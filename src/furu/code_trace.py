@@ -840,6 +840,8 @@ class _Collector:
             rel: _content_hash(text) for rel, text in state.sources.items()
         }
         self.hashes: dict[str, str | None] = {}
+        # Repo modules that only another process imported: a rank (`add_ran`).
+        self.modules: dict[str, tuple[str, str | None]] = {}
         self.thread = threading.get_ident()
         self._lock = threading.Lock()
 
@@ -1020,6 +1022,42 @@ def recording(
             log.close()
 
 
+@dataclass(frozen=True, slots=True)
+class Ran:
+    """What a traced call ran in another process: rank 0 of ``furu.run_ranks``."""
+
+    ran: dict[str, set[str]]
+    hashes: dict[str, str | None]
+    opened: set[str]
+    modules: dict[str, tuple[str, str | None]]
+
+
+def ran_in(run: Recording) -> Ran:
+    collector = run._collector
+    assert collector is not None
+    modules = _repo_modules(collector.root)
+    return Ran(collector.ran, collector.hashes, collector.opened, modules)
+
+
+def add_ran(ran: Ran) -> None:
+    """Add what another process ran to the call this one traces.
+
+    Its trace.log lines are in the call's already. A file this process ran
+    other code of is stale, so the call is not published.
+    """
+    collector = _active
+    assert collector is not None
+    with collector._lock:
+        for rel, digest in ran.hashes.items():
+            if collector.hashes.setdefault(rel, digest) != digest:
+                collector.hashes[rel] = None
+                collector.log.write(["stale", rel])
+        for rel, names in ran.ran.items():
+            collector.ran.setdefault(rel, set()).update(names)
+        collector.opened |= ran.opened
+        collector.modules |= ran.modules
+
+
 def why_not_resumable(state: LogState | None, *, storage_root: Path) -> str | None:
     """None if the code an earlier attempt ran is unchanged on disk."""
     if state is None:
@@ -1069,7 +1107,8 @@ _CODE: dict[object, _Built] = {}
 def build_trace(run: Recording, *, label: str, warn: Callable[[str], None]) -> Trace:
     """The trace of a finished call; raises StaleCodeError if unsafe."""
     root = repo_root()
-    modules = _repo_modules(str(root) + os.sep)
+    assert run._collector is not None
+    modules = _repo_modules(str(root) + os.sep) | run._collector.modules
     key = (root, frozenset(run.ran.items()), frozenset(modules.items()))
     texts, code, found = _CODE.get(key, (None, {}, []))
     if texts is None or any(_read(root / rel) != text for rel, text in texts.items()):
@@ -1079,7 +1118,6 @@ def build_trace(run: Recording, *, label: str, warn: Callable[[str], None]) -> T
         )
         _CODE[key] = read, code, found
     warnings = list(found)
-    assert run._collector is not None
     if opened := sorted(run._collector.opened):
         more = f" and {len(opened) - 3} more" if len(opened) > 3 else ""
         warnings.append(

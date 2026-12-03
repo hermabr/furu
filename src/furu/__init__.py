@@ -12,6 +12,7 @@ from furu.migration.steps import (
     Renamed,
 )
 from furu.provenance import submitting_repo_root
+from furu.ranks import run_ranks
 from furu.resources import Worker
 from furu.result.codec import Codec
 from furu.serializer.registry import Serializer
@@ -44,5 +45,6 @@ __all__ = [
     "dependency",
     "get_logger",
     "load_existing",
+    "run_ranks",
     "submitting_repo_root",
 ]
