@@ -44,6 +44,7 @@ from furu.storage import attempt_lock, events
 from furu.storage._layout import (
     FIXED,
     data_dir_in,
+    data_target_in,
     events_path_in,
     log_path_in,
     result_dir_in,
@@ -470,7 +471,7 @@ def _create_group(group: list[Spec], attempt: Path) -> Path:
             logged = LogState.read(trace_log_path_in(attempt))
             if why := why_not_resumable(logged, storage_root=metadata.storage):
                 lead.logger.info("starting %s over: %s", label, why)
-                shutil.rmtree(data_dir_in(attempt), ignore_errors=True)
+                attempt_lock.drop_data(attempt)
                 shutil.rmtree(scratch_dir_in(attempt), ignore_errors=True)
                 trace_log_path_in(attempt).unlink(missing_ok=True)
             else:
@@ -513,7 +514,8 @@ def _create_group(group: list[Spec], attempt: Path) -> Path:
                 results,
                 result_dir,
                 spec_classes=[type(obj) for obj in group],
-                data_dir=data_dir_in(attempt),
+                data_dir=data_target_in(attempt) or data_dir_in(attempt),
+                scratch_dir=scratch_dir_in(attempt),
                 label=cls.__name__,
             )
             trace = None

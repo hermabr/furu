@@ -30,7 +30,12 @@ from pathlib import Path
 
 from furu import slurm
 from furu.logging import get_logger
-from furu.storage._layout import list_names, scratch_dir_in
+from furu.storage._layout import (
+    data_dir_in,
+    data_target_in,
+    list_names,
+    scratch_dir_in,
+)
 
 logger = get_logger()
 _RACE = frozenset({errno.EEXIST, errno.ENOTEMPTY, errno.ENOENT, errno.ESTALE})
@@ -109,10 +114,10 @@ def free(run: Path) -> Path | None:
     )
 
 
-def trash(folder: Path, *, into: Path | None = None) -> OSError | None:
-    """Delete ``folder``: one rename takes it out of sight whole, whatever
-    becomes of deleting it."""
-    dest = (into or folder.parent.parent) / f".trash__{secrets.token_hex(8)}"
+def _remove(folder: Path, into: Path) -> OSError | None:
+    """One rename takes ``folder`` out of sight whole, whatever becomes of
+    deleting it."""
+    dest = into / f".trash__{secrets.token_hex(8)}"
     err: OSError | None = None
     try:
         os.rename(folder, dest)
@@ -120,6 +125,25 @@ def trash(folder: Path, *, into: Path | None = None) -> OSError | None:
         err = exc
     shutil.rmtree(dest, ignore_errors=True)
     return err
+
+
+def trash(folder: Path, *, into: Path | None = None) -> OSError | None:
+    """Delete ``folder``, then the data folder its data link points to."""
+    # Read first: the link is relative and does not resolve from the trash.
+    data = data_target_in(folder)
+    err = _remove(folder, into or folder.parent.parent)
+    if err is None and data is not None:
+        _remove(data, data.parent)
+    return err
+
+
+def drop_data(folder: Path) -> None:
+    """Delete the working folder's data, so its next create() gets a new folder."""
+    if (data := data_target_in(folder)) is not None:
+        data_dir_in(folder).unlink()
+        _remove(data, data.parent)
+    else:
+        shutil.rmtree(data_dir_in(folder), ignore_errors=True)
 
 
 def acquire(run: Path, *, token: str | None = None) -> tuple[Path, os.stat_result]:
@@ -230,6 +254,8 @@ def publish(mine: Path, dest: Path, claimed: os.stat_result) -> None:
         # The run is there: this rename happened and its answer was lost, or
         # another worker published the run first and this folder is left over.
         if mine.name in list_names(mine.parent):
+            if (data := data_target_in(mine)) and data == data_target_in(dest):
+                data_dir_in(mine).unlink()  # the run's data, not this folder's
             trash(mine)
     shutil.rmtree(moved_scratch, ignore_errors=True)
     with suppress(OSError):

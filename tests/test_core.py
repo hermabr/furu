@@ -37,9 +37,11 @@ from furu.result.bundle import _save_result_bundle
 from furu.storage import attempt_lock
 from furu.storage._layout import (
     data_dir_in,
+    data_target_in,
     events_path_in,
     log_path_in,
     result_dir_in,
+    scratch_dir_in,
 )
 
 type SOME_TYPE = Literal["a", "b"] | int
@@ -123,7 +125,7 @@ class DoneProbe(Spec):
 
 class DirectoryPeekingValue(Spec):
     def create(self) -> str:
-        assert self.directory.data == working_folder(self) / "data"
+        assert self.directory.data == data_target_in(working_folder(self))
         with pytest.raises(RuntimeError, match=r"only available inside"):
             _ = Node(name="other").directory
         return "ok"
@@ -139,7 +141,7 @@ class BatchedDirectoryValue(Spec):
     def create(
         objs: list["BatchedDirectoryValue"], directory: furu.SpecDirectory
     ) -> list[Path]:
-        assert directory.data == working_folder(objs) / "data"
+        assert directory.data == data_target_in(working_folder(objs))
         with pytest.raises(RuntimeError, match=r"create\(specs, directory\)"):
             _ = objs[0].directory
         paths = [directory.data / f"{obj.key}.txt" for obj in objs]
@@ -1215,7 +1217,8 @@ def test_unused_data_dir_is_not_created_by_create() -> None:
 
     assert node.create() == "Node(unused-data)"
 
-    assert not data_dir_in(run_of(node)).exists()
+    assert not data_dir_in(run_of(node)).is_symlink()
+    assert not (node._class_dir / "data").exists()
 
 
 def test_directory_is_only_available_inside_own_create() -> None:
@@ -1242,8 +1245,9 @@ def test_a_batch_has_one_directory_and_a_spec_of_it_has_none() -> None:
 
     paths = _load_or_create(objs)
 
-    # A path into data/ is stored relative to it, so it follows the rename.
-    data = run_of(objs[0]) / "data"
+    # The run's data folder never moves, and the run links to it.
+    data = data_target_in(run_of(objs[0]))
+    assert data is not None and data.parent == objs[0]._class_dir / "data"
     assert paths == [data / "1.txt", data / "2.txt"]
     assert [path.read_text(encoding="utf-8") for path in paths] == ["dir:1", "dir:2"]
 
@@ -1531,6 +1535,7 @@ def test_no_create_hook_loads_cached_result() -> None:
         result_dir_in(fixed_run(obj)),
         spec_classes=[NoCreateHookValue],
         data_dir=data_dir_in(fixed_run(obj)),
+        scratch_dir=scratch_dir_in(fixed_run(obj)),
         label="NoCreateHookValue",
     )
 

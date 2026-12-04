@@ -28,7 +28,12 @@ from furu.result.codec import (
     CodecMeta,
     NumpyNpyCodec,
 )
-from furu.storage._layout import data_dir_in, result_dir_in
+from furu.storage._layout import (
+    data_dir_in,
+    data_target_in,
+    result_dir_in,
+    scratch_dir_in,
+)
 
 np = pytest.importorskip("numpy")
 pl = pytest.importorskip("polars")
@@ -45,6 +50,7 @@ def _save_rows(
         bundle_dir,
         spec_classes=[Rows] * len(values),
         data_dir=data_dir_in(bundle_dir.parent),
+        scratch_dir=scratch_dir_in(bundle_dir.parent),
         label=label,
     )
 
@@ -141,13 +147,13 @@ class DataPathResult(Spec):
         return path
 
 
-def test_data_dir_path_follows_publish() -> None:
+def test_data_dir_path_is_the_same_once_published() -> None:
     obj = DataPathResult()
 
     result = obj.create()
 
-    version = run_of(obj)
-    assert result == data_dir_in(version).resolve() / "model.bin"
+    data = data_target_in(run_of(obj))
+    assert data is not None and result == data / "model.bin"
     assert result.read_text(encoding="utf-8") == "weights"
     assert obj.load_existing() == result
 
@@ -800,11 +806,12 @@ class DataDirPathResult(Spec):
 def test_codec_metadata_path_round_trips_shared_data_dir_path() -> None:
     obj = DataDirPathResult()
     loaded = obj.create()
-    data_path = data_dir_in(run_of(obj)) / "data.zarr"
+    data = data_target_in(run_of(obj))
+    assert data is not None
+    data_path = data / "data.zarr"
 
-    # Data-dir paths move when the attempt is published, so the creating run
-    # gets the stored value back, exactly as a later load would.
-    assert loaded["first"].path.resolve() == data_path.resolve()
+    # The creating run gets the stored value back, exactly as a later load would.
+    assert loaded["first"].path == data_path
 
     assert not (
         result_dir_in(run_of(obj)) / "rows" / "0" / "first" / "data.zarr"
@@ -812,7 +819,7 @@ def test_codec_metadata_path_round_trips_shared_data_dir_path() -> None:
 
     loaded_again = obj.load_existing()
 
-    assert loaded_again["first"].path == data_path.resolve()
+    assert loaded_again["first"].path == data_path
 
 
 def test_codec_metadata_path_outside_data_dir_raises_at_save(tmp_path: Path) -> None:

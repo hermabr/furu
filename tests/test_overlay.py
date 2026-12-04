@@ -436,7 +436,8 @@ def test_delete_removes_what_the_overlay_holds(overlay: Path) -> None:
             failing.create()
         run, working = run_of(corpus), attempt_parent([failing])
         assert working.is_relative_to(overlay)
-        assert any(working.rglob("partial.txt"))
+        data = failing._class_dir / "data"
+        assert data.is_relative_to(overlay) and any(data.rglob("partial.txt"))
 
         with patch("builtins.input", return_value="n"):
             assert not corpus.delete()
@@ -445,6 +446,7 @@ def test_delete_removes_what_the_overlay_holds(overlay: Path) -> None:
 
         assert not run.exists()
         assert not working.exists()
+        assert os.listdir(data) == []
         assert not corpus.done
         assert not corpus.delete(mode="force")
         assert corpus.create() == "corpus a"

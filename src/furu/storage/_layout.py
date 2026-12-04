@@ -7,9 +7,9 @@ from pathlib import Path
 from furu.utils import _hash_dict_deterministically
 
 # A class folder {storage}/{class name}/{class part} holds schema.ndjson,
-# attempts/, one folder per code version, and remembered/ when the class has a
-# @furu.dependency(remember=True) method. The class name is one path component,
-# so the folders under it are exactly its class parts.
+# attempts/, data/, one folder per code version, and remembered/ when the class
+# has a @furu.dependency(remember=True) method. The class name is one path
+# component, so the folders under it are exactly its class parts.
 #
 #   attempts/<run>/<owner>/   the working folder of a run in progress, named for
 #                             who holds it (see attempt_lock); nothing else is
@@ -17,11 +17,16 @@ from furu.utils import _hash_dict_deterministically
 #   attempts/.<kind>__<tok>/  a folder on its way in or out: never a run
 #   <code version>/trace.json which code its runs ran; "fixed" has none
 #   <code version>/runs/<run> a published run, which never changes again
+#   data/<run>__<uid>/        a run's data folder, made when its create() first
+#                             asks for it; it never moves
 #   remembered/               what such methods returned, a file per launch
 #
 # A working folder is renamed into runs/ under its run's name, so both share
 # the run layout below. A run holds one row per spec: the specs of one batch,
-# or the one spec of a class without @furu.batched.
+# or the one spec of a class without @furu.batched. Its data is a link to the
+# run's folder in data/, relative and three folders up, which resolves from
+# attempts/<run>/<owner>/ and from <code version>/runs/<run>/ alike: files
+# there keep their paths across retries and publishing.
 
 FIXED = "fixed"
 REMEMBERED = "remembered"
@@ -72,11 +77,11 @@ def list_names(folder: Path) -> list[str]:
 
 
 def version_dirs_in(class_dir: Path) -> list[Path]:
-    """The class's code-version folders: not attempts/, remembered/ or the schema files."""
+    """The class's code-version folders: not attempts/, data/, remembered/ or the schema files."""
     return [
         class_dir / name
         for name in sorted(list_names(class_dir))
-        if name not in ("attempts", REMEMBERED) and "." not in name
+        if name not in ("attempts", "data", REMEMBERED) and "." not in name
     ]
 
 
@@ -105,7 +110,20 @@ def log_path_in(run_dir: Path) -> Path:
 
 
 def data_dir_in(run_dir: Path) -> Path:
+    """The run's link to its data folder; a folder of its own in older runs."""
     return run_dir / "data"
+
+
+def data_target_in(run_dir: Path) -> Path | None:
+    """The folder the run's data link points to, if it has one.
+
+    Followed one hop by hand, not resolved: resolving would also rewrite the
+    mount's own links, such as /afs to /sphinx.
+    """
+    link = data_dir_in(run_dir)
+    if not link.is_symlink():
+        return None
+    return Path(os.path.normpath(run_dir / os.readlink(link)))
 
 
 def scratch_dir_in(run_dir: Path) -> Path:
