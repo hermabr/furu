@@ -30,7 +30,6 @@ from furu.storage._layout import (
     BATCH,
     FIXED,
     data_dir_in,
-    data_target_in,
     events_path_in,
     list_names,
     result_dir_in,
@@ -226,7 +225,7 @@ def load_rows(objs: Sequence[Spec], rows: Sequence[Row]) -> list[object]:
         loaded = load_result_bundle(
             result_dir_in(run),
             list(held),
-            data_dir=data_target_in(run) or data_dir_in(run),
+            data_dir=data_dir_in(run),
             spec_classes=[type(obj) for obj in held.values()],
         )
         values.update(zip((Row(run, index) for index in held), loaded, strict=True))

@@ -110,20 +110,15 @@ def log_path_in(run_dir: Path) -> Path:
 
 
 def data_dir_in(run_dir: Path) -> Path:
-    """The run's link to its data folder; a folder of its own in older runs."""
-    return run_dir / "data"
-
-
-def data_target_in(run_dir: Path) -> Path | None:
-    """The folder the run's data link points to, if it has one.
+    """The run's data folder: where its data link points, else ``run_dir/data``.
 
     Followed one hop by hand, not resolved: resolving would also rewrite the
     mount's own links, such as /afs to /sphinx.
     """
-    link = data_dir_in(run_dir)
-    if not link.is_symlink():
-        return None
-    return Path(os.path.normpath(run_dir / os.readlink(link)))
+    link = run_dir / "data"
+    if link.is_symlink():
+        return Path(os.path.normpath(run_dir / os.readlink(link)))
+    return link
 
 
 def scratch_dir_in(run_dir: Path) -> Path:

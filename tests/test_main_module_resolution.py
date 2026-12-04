@@ -161,7 +161,7 @@ from pathlib import Path
 from collections.abc import Mapping
 
 from furu import Metadata, Spec, plan
-from furu.storage._layout import data_dir_in, scratch_dir_in
+from furu.storage._layout import data_dir_in
 from furu.result.bundle import load_result_bundle, _save_result_bundle
 from furu.result.codec import Codec
 
@@ -217,7 +217,6 @@ if __name__ == "__main__":
         payload_bundle,
         spec_classes=[Adder],
         data_dir=data_dir_in(payload_bundle.parent),
-        scratch_dir=scratch_dir_in(payload_bundle.parent),
         label="Payload",
     )
     (payload_loaded,) = load_result_bundle(
@@ -233,7 +232,6 @@ if __name__ == "__main__":
         codec_bundle,
         spec_classes=[Adder],
         data_dir=data_dir_in(codec_bundle.parent),
-        scratch_dir=scratch_dir_in(codec_bundle.parent),
         label="bytes",
     )
     (codec_loaded,) = load_result_bundle(

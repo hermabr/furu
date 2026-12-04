@@ -44,7 +44,6 @@ from furu.storage import attempt_lock, events
 from furu.storage._layout import (
     FIXED,
     data_dir_in,
-    data_target_in,
     events_path_in,
     log_path_in,
     result_dir_in,
@@ -514,8 +513,7 @@ def _create_group(group: list[Spec], attempt: Path) -> Path:
                 results,
                 result_dir,
                 spec_classes=[type(obj) for obj in group],
-                data_dir=data_target_in(attempt) or data_dir_in(attempt),
-                scratch_dir=scratch_dir_in(attempt),
+                data_dir=data_dir_in(attempt),
                 label=cls.__name__,
             )
             trace = None

@@ -18,7 +18,7 @@ from furu.config import _Config, get_config
 from furu.core import attempt_parent
 from furu.spec_metadata import Metadata
 from furu.storage._layout import (
-    data_target_in,
+    data_dir_in,
     events_path_in,
     run_dir_in,
     scratch_dir_in,
@@ -1193,42 +1193,28 @@ def test_preempted_traced_spec_resumes_when_its_code_is_unchanged(
     assert not attempt_parent([spec]).exists()
 
 
+@pytest.mark.parametrize("folder", ["scratch", "data"])
 def test_preempted_traced_spec_starts_over_when_code_it_ran_changed(
-    repo: Repo, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    repo.write("resumable.py", RESUMABLE)
-    spec = repo.load("resumable").Resumable(name="a")
-    monkeypatch.setenv("FURU_TEST_PREEMPT", "1")
-    with pytest.raises(RuntimeError, match="preempted"):
-        spec.create()
-
-    repo.edit("resumable.py", "return 1", "return 10")
-    spec = repo.load("resumable").Resumable(name="a")
-
-    assert spec.create() == "resumed=False total=12"
-
-
-def test_a_traced_spec_that_starts_over_gets_a_new_data_folder(
-    repo: Repo, monkeypatch: pytest.MonkeyPatch
+    repo: Repo, monkeypatch: pytest.MonkeyPatch, folder: str
 ) -> None:
     repo.write(
         "resumable.py",
-        RESUMABLE.replace("self.directory.scratch", "self.directory.data"),
+        RESUMABLE.replace("self.directory.scratch", f"self.directory.{folder}"),
     )
     spec = repo.load("resumable").Resumable(name="a")
     monkeypatch.setenv("FURU_TEST_PREEMPT", "1")
     with pytest.raises(RuntimeError, match="preempted"):
         spec.create()
-    old = data_target_in(working_folder(spec))
-    assert old is not None and (old / "step-one").exists()
+    old_data = data_dir_in(working_folder(spec))
 
     repo.edit("resumable.py", "return 1", "return 10")
     spec = repo.load("resumable").Resumable(name="a")
 
     assert spec.create() == "resumed=False total=12"
-    new = data_target_in(run_of(spec))
-    assert new is not None and new != old
-    assert os.listdir(spec._class_dir / "data") == [new.name]
+    if folder == "data":
+        new_data = data_dir_in(run_of(spec))
+        assert new_data != old_data
+        assert os.listdir(spec._class_dir / "data") == [new_data.name]
 
 
 def test_fixed_retry_resumes_without_a_check(

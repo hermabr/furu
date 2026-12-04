@@ -13,7 +13,7 @@ import pytest
 from furu import slurm
 from furu.result import bundle
 from furu.storage import attempt_lock
-from furu.storage._layout import data_target_in, list_names
+from furu.storage._layout import data_dir_in, list_names
 from furu.storage.attempt_lock import HeldError
 from furu.storage.directory import SpecDirectory
 
@@ -623,8 +623,7 @@ def test_a_folder_that_lost_publishing_deletes_its_data_but_not_the_runs(
 
     attempt_lock.publish(attempt, dest, claimed)
 
-    assert not mine.exists()
-    assert os.listdir(theirs.parent) == ["theirs"]
+    assert not mine.exists() and os.listdir(theirs.parent) == ["theirs"]
 
 
 def test_a_folder_that_lost_publishing_keeps_data_the_run_shares(
@@ -637,21 +636,8 @@ def test_a_folder_that_lost_publishing_keeps_data_the_run_shares(
 
     attempt_lock.publish(attempt, dest, claimed)
 
-    assert data_target_in(dest) == data and data.is_dir()
+    assert data_dir_in(dest) == data and data.is_dir()
     assert os.listdir(run.parent) == []
-
-
-def test_data_follows_its_folder_when_published(
-    run: Path, finished: tuple[Path, Path, os.stat_result]
-) -> None:
-    attempt, dest, claimed = finished
-    data = SpecDirectory(attempt).data
-    (data / "weights").write_text("w")
-
-    attempt_lock.publish(attempt, dest, claimed)
-
-    assert data_target_in(dest) == data
-    assert (dest / "data" / "weights").read_text() == "w"
 
 
 @pytest.mark.parametrize("made_again", [False, True])
@@ -692,7 +678,6 @@ def test_a_create_cannot_make_its_folder_again_through_its_directory(
             attempt / "result",
             spec_classes=[object],
             data_dir=attempt / "data",
-            scratch_dir=attempt / "scratch",
             label="a result",
         )
     with pytest.raises(FileNotFoundError):

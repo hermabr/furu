@@ -26,6 +26,7 @@ from furu._declared_types import cached_type_hints, child_declared_type
 from furu.constants import FIELDSMARKER, KINDMARKER, TYPEMARKER
 from furu.logging import get_logger
 from furu.result.codec import Codec, CodecMeta
+from furu.storage._layout import scratch_dir_in
 from furu.utils import JsonValue, fully_qualified_name, resolve_fully_qualified_name
 
 WRAPPER_KEY: Final = "$furu"
@@ -550,7 +551,6 @@ def _save_result_bundle(
     *,
     spec_classes: Sequence[type],
     data_dir: Path,
-    scratch_dir: Path,
     label: str,
 ) -> None:
     """Store one result per row, of a spec of the class at its index in ``spec_classes``.
@@ -561,7 +561,7 @@ def _save_result_bundle(
     # must not make the folder again under the old name.
     bundle_dir.mkdir()
 
-    writer = _Writer(data_dir, scratch_dir)
+    writer = _Writer(data_dir, scratch_dir_in(bundle_dir.parent))
     manifest: list[JsonValue] = []
     for row, (spec_cls, value) in enumerate(zip(spec_classes, values, strict=True)):
         writer.row = row
