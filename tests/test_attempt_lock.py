@@ -13,7 +13,7 @@ import pytest
 from furu import slurm
 from furu.result import bundle
 from furu.storage import attempt_lock
-from furu.storage._layout import list_names
+from furu.storage._layout import data_dir_in, list_names
 from furu.storage.attempt_lock import HeldError
 from furu.storage.directory import SpecDirectory
 
@@ -611,6 +611,35 @@ def test_a_run_that_is_already_published_is_not_replaced(
     assert os.listdir(run.parent) == []  # the folder that lost is deleted
 
 
+def test_a_folder_that_lost_publishing_deletes_its_data_but_not_the_runs(
+    run: Path, finished: tuple[Path, Path, os.stat_result]
+) -> None:
+    attempt, dest, claimed = finished
+    mine = SpecDirectory(attempt).data
+    dest.mkdir(parents=True)
+    theirs = run.parent.parent / "data" / "theirs"
+    theirs.mkdir()
+    (dest / "data").symlink_to(Path("..", "..", "..", "data", "theirs"))
+
+    attempt_lock.publish(attempt, dest, claimed)
+
+    assert not mine.exists() and os.listdir(theirs.parent) == ["theirs"]
+
+
+def test_a_folder_that_lost_publishing_keeps_data_the_run_shares(
+    run: Path, finished: tuple[Path, Path, os.stat_result]
+) -> None:
+    attempt, dest, claimed = finished
+    data = SpecDirectory(attempt).data
+    dest.mkdir(parents=True)
+    (dest / "data").symlink_to(os.readlink(attempt / "data"))
+
+    attempt_lock.publish(attempt, dest, claimed)
+
+    assert data_dir_in(dest) == data and data.is_dir()
+    assert os.listdir(run.parent) == []
+
+
 @pytest.mark.parametrize("made_again", [False, True])
 def test_a_folder_that_was_taken_from_its_process_is_not_published(
     run: Path, finished: tuple[Path, Path, os.stat_result], made_again: bool
@@ -655,6 +684,7 @@ def test_a_create_cannot_make_its_folder_again_through_its_directory(
         bundle._make_in(attempt / "result", Path("artifacts", "weights", "layer"))
 
     assert os.listdir(run) == ["free__manual"]
+    assert not (run.parent.parent / "data").exists()  # nothing left behind
 
 
 def test_a_directory_in_a_bundle_is_made_with_the_ones_above_it(tmp_path: Path) -> None:
@@ -675,6 +705,18 @@ def test_a_free_folder_is_deleted_with_what_held_it(run: Path) -> None:
     attempt_lock.discard(run)
 
     assert os.listdir(run.parent) == []
+
+
+def test_a_deleted_folder_takes_its_data_with_it(run: Path) -> None:
+    attempt, _ = attempt_lock.acquire(run)
+    data = SpecDirectory(attempt).data
+    assert SpecDirectory(attempt).data == data  # a second look finds the same
+    attempt_lock.release(attempt)
+
+    attempt_lock.discard(run)
+
+    assert os.listdir(run.parent) == []
+    assert os.listdir(data.parent) == []
 
 
 def test_deleting_the_folder_of_a_run_that_has_none_does_nothing(run: Path) -> None:

@@ -66,6 +66,7 @@ class _Writer:
     """Sets aside the codec values of every row, by their position in the result."""
 
     data_dir: Path
+    scratch_dir: Path
     row: int = 0
     # The class of the row's spec.
     spec_cls: type = object
@@ -202,8 +203,7 @@ def _dump_value(
                 )
             return out
         case Path():
-            data_dir = writer.data_dir
-            scratch_dir = scratch_dir_in(data_dir.parent)
+            data_dir, scratch_dir = writer.data_dir, writer.scratch_dir
             resolved = value.resolve()
             if resolved.is_relative_to(scratch_dir.resolve()):
                 raise ValueError(
@@ -212,7 +212,7 @@ def _dump_value(
                     f"once the result is stored: {value}"
                 )
             if resolved.is_relative_to(data_dir.resolve()):
-                # The data dir moves when the attempt is published.
+                # Relative, so that the whole store can be moved.
                 return _wrap(
                     "data_path",
                     value=resolved.relative_to(data_dir.resolve()).as_posix(),
@@ -561,7 +561,7 @@ def _save_result_bundle(
     # must not make the folder again under the old name.
     bundle_dir.mkdir()
 
-    writer = _Writer(data_dir)
+    writer = _Writer(data_dir, scratch_dir_in(bundle_dir.parent))
     manifest: list[JsonValue] = []
     for row, (spec_cls, value) in enumerate(zip(spec_classes, values, strict=True)):
         writer.row = row

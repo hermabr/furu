@@ -30,7 +30,7 @@ from pathlib import Path
 
 from furu import slurm
 from furu.logging import get_logger
-from furu.storage._layout import list_names, scratch_dir_in
+from furu.storage._layout import data_dir_in, list_names, scratch_dir_in
 
 logger = get_logger()
 _RACE = frozenset({errno.EEXIST, errno.ENOTEMPTY, errno.ENOENT, errno.ESTALE})
@@ -110,8 +110,10 @@ def free(run: Path) -> Path | None:
 
 
 def trash(folder: Path, *, into: Path | None = None) -> OSError | None:
-    """Delete ``folder``: one rename takes it out of sight whole, whatever
-    becomes of deleting it."""
+    """Delete ``folder`` (and its linked data folder): one rename takes
+    ``folder`` out of sight whole, whatever becomes of deleting it."""
+    # Read first: the link is relative and does not resolve from the trash.
+    data = data_dir_in(folder) if (folder / "data").is_symlink() else None
     dest = (into or folder.parent.parent) / f".trash__{secrets.token_hex(8)}"
     err: OSError | None = None
     try:
@@ -119,6 +121,8 @@ def trash(folder: Path, *, into: Path | None = None) -> OSError | None:
     except OSError as exc:
         err = exc
     shutil.rmtree(dest, ignore_errors=True)
+    if err is None and data is not None:
+        shutil.rmtree(data, ignore_errors=True)
     return err
 
 
@@ -230,6 +234,8 @@ def publish(mine: Path, dest: Path, claimed: os.stat_result) -> None:
         # The run is there: this rename happened and its answer was lost, or
         # another worker published the run first and this folder is left over.
         if mine.name in list_names(mine.parent):
+            if (mine / "data").is_symlink() and data_dir_in(mine) == data_dir_in(dest):
+                (mine / "data").unlink()  # the run's data, not this folder's
             trash(mine)
     shutil.rmtree(moved_scratch, ignore_errors=True)
     with suppress(OSError):

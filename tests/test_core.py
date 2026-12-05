@@ -1,9 +1,12 @@
+import contextvars
 import logging
 import os
 import re
 import shutil
 import sys
+import threading
 import types
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import (
     FrozenInstanceError,
     dataclass,
@@ -123,7 +126,7 @@ class DoneProbe(Spec):
 
 class DirectoryPeekingValue(Spec):
     def create(self) -> str:
-        assert self.directory.data == working_folder(self) / "data"
+        assert self.directory.data == data_dir_in(working_folder(self))
         with pytest.raises(RuntimeError, match=r"only available inside"):
             _ = Node(name="other").directory
         return "ok"
@@ -139,7 +142,7 @@ class BatchedDirectoryValue(Spec):
     def create(
         objs: list["BatchedDirectoryValue"], directory: furu.SpecDirectory
     ) -> list[Path]:
-        assert directory.data == working_folder(objs) / "data"
+        assert directory.data == data_dir_in(working_folder(objs))
         with pytest.raises(RuntimeError, match=r"create\(specs, directory\)"):
             _ = objs[0].directory
         paths = [directory.data / f"{obj.key}.txt" for obj in objs]
@@ -1216,6 +1219,7 @@ def test_unused_data_dir_is_not_created_by_create() -> None:
     assert node.create() == "Node(unused-data)"
 
     assert not data_dir_in(run_of(node)).exists()
+    assert not (node._class_dir / "data").exists()
 
 
 def test_directory_is_only_available_inside_own_create() -> None:
@@ -1242,10 +1246,101 @@ def test_a_batch_has_one_directory_and_a_spec_of_it_has_none() -> None:
 
     paths = _load_or_create(objs)
 
-    # A path into data/ is stored relative to it, so it follows the rename.
-    data = run_of(objs[0]) / "data"
+    # The run's data folder never moves, and the run links to it.
+    data = data_dir_in(run_of(objs[0]))
+    assert data.parent == objs[0]._class_dir / "data"
     assert paths == [data / "1.txt", data / "2.txt"]
     assert [path.read_text(encoding="utf-8") for path in paths] == ["dir:1", "dir:2"]
+
+
+_data_dir_fail: list[bool] = []
+_data_dir_seen: list[Path] = []
+_moved_store: list[Path] = []
+
+
+class StationaryDataSpec(Spec):
+    name: str
+
+    def create(self) -> dict[str, object]:
+        data = self.directory.data
+        _data_dir_seen.append(data)
+        if not (data / "weights").exists():
+            (data / "weights").write_text("w", encoding="utf-8")
+            (data / "latest").symlink_to(data / "weights")  # absolute symlink
+        if _data_dir_fail and _data_dir_fail.pop(0):
+            raise RuntimeError("preempted")
+        return {"path": data / "weights", "text": str(data / "latest")}
+
+
+class MovedStoreSpec(Spec):
+    def metadata(self) -> Metadata:
+        return Metadata(storage=_moved_store[0])
+
+    def create(self) -> Path:
+        path = self.directory.data / "out.txt"
+        path.write_text("moved", encoding="utf-8")
+        return path
+
+
+class ThreadedDataSpec(Spec):
+    def create(self) -> list[Path]:
+        barrier = threading.Barrier(4)
+
+        def fetch() -> Path:
+            barrier.wait()
+            return self.directory.data
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            futures = [
+                pool.submit(contextvars.copy_context().run, fetch) for _ in range(4)
+            ]
+            return [f.result() for f in futures]
+
+
+def test_data_dir_stays_in_place_across_retries_publish_and_delete() -> None:
+    done, failed = StationaryDataSpec(name="done"), StationaryDataSpec(name="failed")
+    _data_dir_fail[:], _data_dir_seen[:] = [True, False, True], []
+    with pytest.raises(RuntimeError, match="preempted"):
+        done.create()
+    assert data_dir_in(working_folder(done)) == _data_dir_seen[0]
+
+    result = done.create()
+    data = _data_dir_seen[0]
+    assert _data_dir_seen == [data, data]
+    assert data.parent == done._class_dir / "data"
+    assert data.name.startswith(f"{done._artifact_hash}__")
+    assert (
+        result
+        == done.load_existing()
+        == {
+            "path": data / "weights",
+            "text": str(data / "latest"),
+        }
+    )
+    assert Path(str(result["text"])).read_text(encoding="utf-8") == "w"
+    assert data_dir_in(run_of(done)) == data
+
+    with pytest.raises(RuntimeError, match="preempted"):
+        failed.create()
+    assert len(os.listdir(done._class_dir / "data")) == 2
+    assert done.delete(mode="force") and failed.delete(mode="force")
+    assert os.listdir(done._class_dir / "data") == []
+
+
+def test_data_dir_survives_store_move_and_concurrent_first_access(
+    tmp_path: Path,
+) -> None:
+    _moved_store[:] = [tmp_path / "before"]
+    MovedStoreSpec().create()
+    shutil.move(tmp_path / "before", tmp_path / "after")
+    _moved_store[:] = [tmp_path / "after"]
+    loaded = MovedStoreSpec().load_existing()
+    assert loaded.is_relative_to(tmp_path / "after") and loaded.read_text() == "moved"
+
+    threaded = ThreadedDataSpec()
+    paths = threaded.create()
+    assert len(set(paths)) == 1
+    assert os.listdir(threaded._class_dir / "data") == [paths[0].name]
 
 
 def test_scratch_survives_retries_and_is_deleted_after_create() -> None:
