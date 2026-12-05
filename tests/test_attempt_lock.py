@@ -684,7 +684,7 @@ def test_a_create_cannot_make_its_folder_again_through_its_directory(
         bundle._make_in(attempt / "result", Path("artifacts", "weights", "layer"))
 
     assert os.listdir(run) == ["free__manual"]
-    assert os.listdir(run.parent.parent / "data") == []  # nothing left behind
+    assert not (run.parent.parent / "data").exists()  # nothing left behind
 
 
 def test_a_directory_in_a_bundle_is_made_with_the_ones_above_it(tmp_path: Path) -> None:

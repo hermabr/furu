@@ -1,4 +1,5 @@
 import secrets
+from contextlib import suppress
 from dataclasses import dataclass
 from functools import cached_property
 from pathlib import Path
@@ -19,29 +20,12 @@ class SpecDirectory:
 
     @cached_property
     def data(self) -> Path:
-        """The run's data folder in {class_dir}/data/, the same path in every
-        attempt and once published, so paths into it stay valid.
-
-        Made on first use, with a link to it in the working folder.
-        """
-        link = self._base_dir / "data"
-        if link.is_symlink():
-            return data_dir_in(self._base_dir)
-        class_dir = self._base_dir.parent.parent.parent
+        """The run's data folder in {class_dir}/data/, the same path across retries and publish."""
         name = f"{self._base_dir.parent.name}__{secrets.token_hex(8)}"
-        target = class_dir / "data" / name
-        target.mkdir(parents=True)
-        try:
-            link.symlink_to(Path("..", "..", "..", "data", name))
-        except FileExistsError:
-            target.rmdir()
-            # Two threads in one create() may both ask for .data at once.
-            if link.is_symlink():
-                return data_dir_in(self._base_dir)
-            raise
-        except BaseException:
-            target.rmdir()
-            raise
+        with suppress(FileExistsError):
+            (self._base_dir / "data").symlink_to(Path("..", "..", "..", "data", name))
+        target = data_dir_in(self._base_dir)
+        target.mkdir(parents=True, exist_ok=True)
         return target
 
     @property
