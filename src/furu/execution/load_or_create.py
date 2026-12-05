@@ -470,7 +470,10 @@ def _create_group(group: list[Spec], attempt: Path) -> Path:
             logged = LogState.read(trace_log_path_in(attempt))
             if why := why_not_resumable(logged, storage_root=metadata.storage):
                 lead.logger.info("starting %s over: %s", label, why)
-                attempt_lock.drop_data(attempt)
+                if (link := attempt / "data").is_symlink():
+                    data = data_dir_in(attempt)
+                    link.unlink()
+                    shutil.rmtree(data, ignore_errors=True)
                 shutil.rmtree(scratch_dir_in(attempt), ignore_errors=True)
                 trace_log_path_in(attempt).unlink(missing_ok=True)
             else:

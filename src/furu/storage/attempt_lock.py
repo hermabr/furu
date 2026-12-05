@@ -109,38 +109,21 @@ def free(run: Path) -> Path | None:
     )
 
 
-def _remove(folder: Path, into: Path) -> OSError | None:
-    """One rename takes ``folder`` out of sight whole, whatever becomes of
-    deleting it."""
-    dest = into / f".trash__{secrets.token_hex(8)}"
+def trash(folder: Path, *, into: Path | None = None) -> OSError | None:
+    """Delete ``folder`` (and its linked data folder): one rename takes
+    ``folder`` out of sight whole, whatever becomes of deleting it."""
+    # Read first: the link is relative and does not resolve from the trash.
+    data = data_dir_in(folder) if (folder / "data").is_symlink() else None
+    dest = (into or folder.parent.parent) / f".trash__{secrets.token_hex(8)}"
     err: OSError | None = None
     try:
         os.rename(folder, dest)
     except OSError as exc:
         err = exc
     shutil.rmtree(dest, ignore_errors=True)
-    return err
-
-
-def trash(folder: Path, *, into: Path | None = None) -> OSError | None:
-    """Delete ``folder``, then the data folder its data link points to."""
-    # Read first: the link is relative and does not resolve from the trash.
-    data = data_dir_in(folder) if (folder / "data").is_symlink() else None
-    err = _remove(folder, into or folder.parent.parent)
     if err is None and data is not None:
-        _remove(data, data.parent)
+        shutil.rmtree(data, ignore_errors=True)
     return err
-
-
-def drop_data(folder: Path) -> None:
-    """Delete the working folder's data, so its next create() gets a new folder."""
-    link = folder / "data"
-    if link.is_symlink():
-        data = data_dir_in(folder)
-        link.unlink()
-        _remove(data, data.parent)
-    else:
-        shutil.rmtree(link, ignore_errors=True)
 
 
 def acquire(run: Path, *, token: str | None = None) -> tuple[Path, os.stat_result]:

@@ -110,13 +110,10 @@ def log_path_in(run_dir: Path) -> Path:
 
 
 def data_dir_in(run_dir: Path) -> Path:
-    """The run's data folder: where its data link points, else ``run_dir/data``.
-
-    Followed one hop by hand, not resolved: resolving would also rewrite the
-    mount's own links, such as /afs to /sphinx.
-    """
+    """The run's data folder; ``run_dir/data`` (missing) until ``.data`` is used."""
     link = run_dir / "data"
     if link.is_symlink():
+        # One hop only, so mount symlinks like /afs -> /sphinx stay intact.
         return Path(os.path.normpath(run_dir / os.readlink(link)))
     return link
 
