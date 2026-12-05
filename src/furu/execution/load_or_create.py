@@ -9,7 +9,7 @@ from itertools import islice
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast, overload
 
-from furu import plan, record, remember
+from furu import plan, ranks, record, remember
 from furu._batched import _BatchedHook, batch_of
 from furu._tree import map_specs, specs_in
 from furu.code_trace import (
@@ -311,6 +311,12 @@ def _load_or_block(objs: list[Spec], *, load: bool) -> list[object]:
     look = Stored()
     rows = [look.row(obj) for obj in objs]
     missing = [obj for obj, row in zip(objs, rows) if row is None]
+    if missing and ranks._in_rank:
+        raise RuntimeError(
+            f"{missing[0].object_id} is not built, and a rank of "
+            "furu.run_ranks() cannot build it. Call its create() before "
+            "furu.run_ranks()."
+        )
     if missing:
         # What a launch would list for them: the classes under them can have
         # changed too.
