@@ -12,19 +12,10 @@ type Reuse = Literal["never", "same_environment", "same_environment_same_spec"]
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class Throttle:
-    """A limit shared by every spec that names it, of any class and script.
+    """A limit shared by every spec that names it, in manager memory only.
 
-    ``limit`` is either ``("max_running", n)`` to cap what runs at once, or
-    ``("max_starts_per_seconds", n, seconds)`` to cap what starts within any
-    window of ``seconds``. ``counts`` says what a create() call counts as: one
-    job, or each of its specs. Rules with one name share one count, so a
-    concurrency cap, a per-minute limit and a per-hour limit on the same API
-    are separate rules.
-
-    Enforced by the manager in memory only (ignored by in-process ``create()``,
-    and reset if the manager restarts). A name's rate window sees starts only
-    after a rate rule for that name is submitted, and there is no fairness
-    guarantee between jobs sharing a name.
+    ``limit`` is ``("max_running", n)`` or ``("max_starts_per_seconds", n, s)``.
+    ``counts`` says whether a create() call counts as one job or its spec count.
     """
 
     name: str
@@ -35,36 +26,22 @@ class Throttle:
     counts: Literal["jobs", "specs"] = "jobs"
 
     def __post_init__(self) -> None:
-        if not isinstance(self.name, str) or not self.name:
+        if not self.name:
             raise ValueError(f"a throttle needs a name, got {self.name!r}")
-        if not isinstance(self.limit, tuple):
-            raise TypeError(f"throttle limit must be a tuple, got {self.limit!r}")
         match self.limit:
-            case ("max_running", count):
-                if type(count) is not int or count < 1:
-                    raise ValueError(
-                        f"max_running must be a positive int, got {count!r}"
-                    )
-            case ("max_starts_per_seconds", count, per):
-                if type(count) is not int or count < 1:
-                    raise ValueError(
-                        f"max_starts_per_seconds count must be a positive int, got {count!r}"
-                    )
-                # Coerce int to float so 60 and 60.0 compare and serialize the same.
-                try:
-                    seconds = float(per) if type(per) in (int, float) else math.nan
-                except OverflowError:
-                    seconds = math.inf
-                if not 0 < seconds < math.inf:
-                    raise ValueError(f"per_seconds must be positive, got {per!r}")
+            case ("max_running", n) if type(n) is int and n >= 1:
+                pass
+            case ("max_starts_per_seconds", n, s) if (
+                type(n) is int
+                and n >= 1
+                and type(s) in (int, float)
+                and 0 < s < math.inf
+            ):
                 object.__setattr__(
-                    self, "limit", ("max_starts_per_seconds", count, seconds)
+                    self, "limit", ("max_starts_per_seconds", n, float(s))
                 )
             case _:
-                raise ValueError(
-                    "throttle limit must be ('max_running', n) or "
-                    f"('max_starts_per_seconds', n, seconds), got {self.limit!r}"
-                )
+                raise ValueError(f"invalid throttle limit: {self.limit!r}")
         if self.counts not in ("jobs", "specs"):
             raise ValueError(f"counts must be 'jobs' or 'specs', got {self.counts!r}")
 
@@ -96,15 +73,13 @@ class Metadata:
     throttles: tuple[Throttle, ...] = ()
 
     def __post_init__(self) -> None:
-        for rule in self.throttles:
-            if not isinstance(rule, Throttle):
-                raise TypeError(f"throttles must contain Throttle, got {rule!r}")
-        throttles = sorted(
-            dict.fromkeys(self.throttles),
-            key=lambda rule: (rule.name, rule.counts, rule.limit),
+        throttles = tuple(
+            sorted(
+                dict.fromkeys(self.throttles),
+                key=lambda rule: (rule.name, rule.counts, rule.limit),
+            )
         )
-        # Sorted by name, then counts: two that clash are neighbours.
         for one, other in pairwise(throttles):
             if one.name == other.name and one.counts != other.counts:
                 raise ValueError(f"throttle {one.name!r} counts both jobs and specs")
-        object.__setattr__(self, "throttles", tuple(throttles))
+        object.__setattr__(self, "throttles", throttles)

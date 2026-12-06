@@ -11,11 +11,6 @@ batches that fit whole, then as much of the oldest stopped batch as there is
 room for. A stopped batch is one that was handed out and did not finish. Its
 working folder is named for its specs in order, so it is continued only when
 it goes out alone.
-
-A batch goes out whole or waits for its throttles: it is never made smaller
-to fit what is left of a limit. The manager holds only what each throttle
-name has running and has started; the limits are each spec's own, and there
-is no fairness guarantee between jobs sharing a name.
 """
 
 from __future__ import annotations
@@ -31,7 +26,6 @@ from collections.abc import Callable, Generator, Iterable, Iterator
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from itertools import islice
-from math import inf
 from pathlib import Path
 from secrets import token_urlsafe
 from typing import assert_never
@@ -142,7 +136,6 @@ class _Lease:
     specs: list[str]
     job: Job
     pool: str
-    # What it counts as under each throttle name while it runs.
     charges: dict[str, int]
     started: float
 
@@ -184,8 +177,7 @@ class Manager:
     # a pool is started when it is first asked for.
     idle: dict[ServerConnection, tuple[str, float]] = field(default_factory=dict)
     last_asked: dict[str, Pool] = field(default_factory=dict)
-    # The starts under each throttle name some spec limits the starts of, as
-    # (when, charge), oldest first, back to the longest window asked of it.
+    # Per throttle name: (when, charge) starts and longest rate window seen.
     started: dict[str, deque[tuple[float, int]]] = field(default_factory=dict)
     longest_window: dict[str, float] = field(default_factory=dict)
     # Each class folder and pair of plans a smaller batch was warned about.
@@ -716,22 +708,14 @@ class Manager:
         return True
 
     def _hand_out(self, connection: ServerConnection, pool: str) -> _Lease | float:
-        """Give a worker of ``pool`` its next job, or say when to ask again.
-
-        Unstarted specs go first, in the order they became ready. A stopped
-        batch leads a job only when no unstarted spec can. A job its
-        throttles do not let start waits whole, and the next one is tried.
-        With none to give, returns when a rate limit first lets one of them
-        start: inf if only a job that ends can.
-        """
+        """Give a worker of ``pool`` its next job, or when a rate limit next opens."""
         now = time.monotonic()
         running = self._running()
-        wake_at = inf
+        wake_at = math.inf
         for placed, queue in self._leads(pool):
             specs, used = self._plan_batch(pool, placed, queue)
             charges = _charges(placed.throttles, len(specs))
-            opens = self._opens(placed.throttles, charges, now, running)
-            if opens > now:
+            if (opens := self._opens(placed.throttles, charges, now, running)) > now:
                 wake_at = min(wake_at, opens)
                 continue
             self._commit_batch(pool, placed, specs, used)
@@ -741,22 +725,19 @@ class Manager:
                     while started and started[0][0] + window <= now:
                         started.popleft()
                     started.append((now, charge))
-            lease = self.leases[connection] = _Lease(
+            self.leases[connection] = lease = _Lease(
                 specs, self._job(specs), pool, charges, now
             )
             return lease
         return wake_at
 
     def _leads(self, pool: str) -> Iterator[tuple[_Placed, Iterable[str]]]:
-        """What can lead a job of ``pool``, in the order tried: how it runs, and
-        the unstarted specs it starts with."""
         for plans in self.unstarted.get(pool, {}).values():
             for queue in plans.values():
                 yield self.placed[next(iter(queue))], queue
         tried = set()
         for stopped in self._startable(lambda spec: pool in self.placed[spec].pools):
             placed = self.placed[stopped.specs[0]]
-            # Stopped batches that join one another lead the same job.
             if (job := (placed.plan, placed.pools[pool])) not in tried:
                 tried.add(job)
                 yield placed, ()
@@ -803,7 +784,6 @@ class Manager:
         )
 
     def _running(self) -> Counter[str]:
-        """What the running jobs count as under each throttle name, across all scripts."""
         running: Counter[str] = Counter()
         for lease in self.leases.values():
             running.update(lease.charges)
@@ -817,22 +797,18 @@ class Manager:
         running: Counter[str],
         spent: Counter[str] | None = None,
     ) -> float:
-        """When ``throttles`` let a job with ``charges`` start: ``now`` if they do.
-
-        inf if only a job that ends can make room. ``spent`` is what jobs
-        that start before it at ``now`` count as.
-        """
         opens = now
         for rule in throttles:
-            charge = charges[rule.name] + (0 if spent is None else spent[rule.name])
+            charge = charges[rule.name] + (spent[rule.name] if spent else 0)
             match rule.limit:
-                case ("max_running", max_running):
-                    if running[rule.name] + charge > max_running:
-                        return inf
-                case ("max_starts_per_seconds", max_starts, per_seconds):
+                case ("max_running", limit):
+                    if running[rule.name] + charge > limit:
+                        return math.inf
+                case ("max_starts_per_seconds", limit, window):
                     started = self.started.get(rule.name, ())
-                    wait = _window_wait(started, max_starts, per_seconds, charge, now)
-                    opens = max(opens, wait)
+                    opens = max(
+                        opens, _window_wait(started, limit, window, charge, now)
+                    )
                 case _ as unreachable:
                     assert_never(unreachable)
         return opens
@@ -857,12 +833,7 @@ class Manager:
     def _plan_batch(
         self, pool: str, placed: _Placed, queue: Iterable[str]
     ) -> tuple[list[str], list[_Stopped]]:
-        """The job a worker of ``pool`` would get that the unstarted ``queue``
-        leads, and the stopped batches it takes specs from. Changes nothing.
-
-        The job is filled from stopped batches: those that fit whole go in
-        first, then as much of the oldest as there is room for.
-        """
+        """Assemble a job for ``pool`` from ``queue`` and stopped batches, without mutating."""
         listed, batch = placed.plan, placed.pools[pool]
 
         def joins(spec: str) -> bool:
@@ -889,12 +860,7 @@ class Manager:
     def _commit_batch(
         self, pool: str, placed: _Placed, specs: list[str], used: list[_Stopped]
     ) -> None:
-        """Make a planned job the job of a worker of ``pool``.
-
-        The rest of a batch that was cut are unstarted specs again. A
-        stopped batch that is not the whole job starts over in a new working
-        folder, and its script is told where the old one is.
-        """
+        """Take a planned job out of queues and stopped batches, warning on splits."""
         listed, batch = placed.plan, placed.pools[pool]
         taken = set(specs)
         for spec in specs:
@@ -940,91 +906,65 @@ class Manager:
             return [s.pools[pool] for s in self.scripts if pool in s.pools]
 
     def demand(self, pool: str) -> int:
-        """Workers ``pool`` should have: busy ones plus jobs it could start now.
-
-        Jobs are counted in the order they would go out, each one charged to
-        its throttles. A stopped batch counts before its working folder is
-        known to be free: it is only looked at once a worker asks.
-        """
+        """Workers ``pool`` should have: busy ones plus jobs it could start now."""
         with self.lock:
             max_workers = max((a.max_workers for a in self.asked(pool)), default=0)
             now = time.monotonic()
             running, spent = self._running(), Counter()
-            jobs = sum(1 for lease in self.leases.values() if lease.pool == pool)
-            if jobs >= max_workers:
-                return max_workers
-
-            stopped_by_job: dict[tuple[_Plan, Batch], tuple[_Placed, int]] = {}
+            jobs = sum(lease.pool == pool for lease in self.leases.values())
+            waiting: dict[tuple[_Plan, Batch], tuple[_Placed, int, int]] = {}
+            for plans in self.unstarted.get(pool, {}).values():
+                for queue in plans.values():
+                    placed = self.placed[next(iter(queue))]
+                    waiting[placed.plan, placed.pools[pool]] = (placed, len(queue), 0)
             for batch in self.stopped:
                 if (
                     not batch.held
-                    and pool in (lead := self.placed[batch.specs[0]]).pools
+                    and pool in (placed := self.placed[batch.specs[0]]).pools
                     and not any(map(self.dag.waits, batch.specs))
                 ):
-                    key = (lead.plan, lead.pools[pool])
-                    _, total = stopped_by_job.get(key, (lead, 0))
-                    stopped_by_job[key] = (lead, total + len(batch.specs))
-
-            def count_chunks(placed: _Placed, left: int) -> bool:
-                nonlocal jobs
-                cap, throttles = placed.pools[pool].cap, placed.throttles
-                started_any = False
+                    key = (placed.plan, placed.pools[pool])
+                    _, unstarted, stopped = waiting.get(key, (placed, 0, 0))
+                    waiting[key] = (placed, unstarted, stopped + len(batch.specs))
+            work = [(p, u + s, s if u else 0) for p, u, s in waiting.values()]
+            for placed, left, fallback in work:
+                cap, started_any = placed.pools[pool].cap, False
                 while left > 0 and jobs < max_workers:
                     size = min(left, cap)
-                    charges = _charges(throttles, size)
-                    if self._opens(throttles, charges, now, running, spent) > now:
+                    charges = _charges(placed.throttles, size)
+                    if (
+                        self._opens(placed.throttles, charges, now, running, spent)
+                        > now
+                    ):
                         break
                     spent.update(charges)
                     jobs += 1
                     left -= size
                     started_any = True
-                return started_any
-
-            for plans in self.unstarted.get(pool, {}).values():
-                for queue in plans.values():
-                    if jobs >= max_workers:
-                        return max_workers
-                    placed = self.placed[next(iter(queue))]
-                    key = (placed.plan, placed.pools[pool])
-                    stopped_count = (
-                        stopped_by_job[key][1] if key in stopped_by_job else 0
-                    )
-                    if count_chunks(placed, len(queue) + stopped_count):
-                        stopped_by_job.pop(key, None)
-
-            for placed, left in stopped_by_job.values():
-                if jobs >= max_workers:
-                    return max_workers
-                count_chunks(placed, left)
+                if not started_any and fallback:
+                    work.append((placed, fallback, 0))
             return min(jobs, max_workers)
 
 
 def _charges(throttles: Iterable[Throttle], size: int) -> dict[str, int]:
-    """What a job of ``size`` specs counts as under each name of ``throttles``."""
     return {rule.name: 1 if rule.counts == "jobs" else size for rule in throttles}
 
 
 def _window_wait(
     started: Iterable[tuple[float, int]],
-    max_starts: int,
-    per_seconds: float,
+    limit: int,
+    window: float,
     charge: int,
     now: float,
 ) -> float:
-    """When ``charge`` more may start under ``max_starts`` per ``per_seconds``.
-
-    ``now`` if they may at once, and inf if not even once every start in
-    ``started``, each a (when, charge) and the oldest first, is too old to count.
-    """
-    live = [(ts, n) for ts, n in started if ts + per_seconds > now]
-    excess = sum(n for _, n in live) + charge - max_starts
+    live = [(ts, n) for ts, n in started if ts + window > now]
+    excess = sum(n for _, n in live) + charge - limit
     if excess <= 0:
         return now
     for ts, n in live:
-        excess -= n
-        if excess <= 0:
-            return ts + per_seconds
-    return inf
+        if (excess := excess - n) <= 0:
+            return ts + window
+    return math.inf
 
 
 def _peer(connection: ServerConnection) -> str:

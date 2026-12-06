@@ -33,14 +33,11 @@ def batch_of(
     The name is the class, the batch key written as a field is in a plan
     line, and the cap, so two launches give the same batch the same name. A
     key that a field could not hold is refused. A spec without
-    ``@furu.batched`` runs alone: a batch of one, named for its throttles
-    too, so the specs of one queue start under the same limits.
+    ``@furu.batched`` runs alone: a batch of one, split by its throttles.
 
     A batch is one create() call in one process that publishes one folder,
     so two specs with one batch key and different Metadata stop the launch.
-    ``firsts`` holds the first spec seen in each batch on each worker. A
-    throttle that counts specs is charged for each one in a batch, so a
-    batch holds no more than such a limit lets start.
+    ``firsts`` holds the first spec seen in each batch on each worker.
     """
     throttles = obj._metadata.throttles
     hook = getattr(type(obj), "_furu_create_hook", None)
