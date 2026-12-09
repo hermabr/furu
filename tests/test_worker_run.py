@@ -21,6 +21,7 @@ from websockets.sync.server import ServerConnection, serve
 import furu
 import furu.dag as dag_module
 import furu.execution.manager as manager_module
+import furu.worker.loop as loop_module
 from furu import Spec, Throttle, Worker, plan, slurm
 from furu.config import get_config
 from furu.core import attempt_parent
@@ -1835,11 +1836,17 @@ def test_worker_loop_raises_when_manager_is_unavailable() -> None:
 
 @pytest.mark.parametrize("pool", ["slurm:abc", "local:abc"])
 def test_only_a_slurm_worker_notes_what_it_ran_in_its_own_output(
-    caplog: pytest.LogCaptureFixture, pool: str
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    pool: str,
 ) -> None:
     leaf = BatchedRunLeaf(value=1)
     other_leaf = BatchedRunLeaf(value=2)
     job = _job(leaf, other_leaf)
+    ticks = iter([100.0, 112.5])
+    monkeypatch.setattr(
+        loop_module, "time", SimpleNamespace(monotonic=lambda: next(ticks))
+    )
 
     with _scripted_worker_server([job]) as server, _captured_furu_logs(caplog):
         worker_loop(f"{server.server_url}/workers/{pool}/100_0")
@@ -1857,6 +1864,7 @@ def test_only_a_slurm_worker_notes_what_it_ran_in_its_own_output(
     assert worker_records == [
         (logging.INFO, "serving exec e1", job.execution_log),
         (logging.INFO, f"running {leaf.object_id} ×2", job.folder),
+        (logging.INFO, f"completed {leaf.object_id} ×2 · 12.5s", None),
         (logging.INFO, "manager closed the connection; exiting", None),
     ] * (pool == "slurm:abc")
 
