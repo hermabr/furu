@@ -1,0 +1,4 @@
+mode = "pr"
+
+[worktree]
+symlinks = ["furu-data"]
