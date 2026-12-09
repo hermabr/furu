@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import queue
 import threading
+import time
 import traceback
 from pathlib import Path
 from typing import assert_never
@@ -10,6 +11,7 @@ from websockets.exceptions import ConnectionClosed
 from websockets.sync.client import ClientConnection, connect
 
 from furu.logging import get_logger
+from furu.utils import format_duration
 from furu.worker import messages
 from furu.worker.execute import ChildSlot
 
@@ -59,6 +61,7 @@ def worker_loop(url: str) -> None:
     child_slot = ChildSlot(worker=worker)
     events: queue.Queue[_Event] = queue.Queue()
     job: messages.Job | None = None
+    started = 0.0
     cancelled = threading.Event()  # replaced with each new job
     execution_log: Path | None = None
     connected = True
@@ -85,6 +88,7 @@ def worker_loop(url: str) -> None:
                     case messages.Job():
                         assert job is None
                         job = event
+                        started = time.monotonic()
                         if own_output:
                             if job.execution_log != execution_log:
                                 execution_log = job.execution_log
@@ -110,6 +114,14 @@ def worker_loop(url: str) -> None:
                         | messages.JobFailedResult()
                         | messages.JobBlockedResult()
                     ):
+                        assert job is not None
+                        if own_output:
+                            logger.info(
+                                "%s %s · %s",
+                                event.status,
+                                job.label,
+                                format_duration(time.monotonic() - started),
+                            )
                         job = None
                         if connected:
                             try:
