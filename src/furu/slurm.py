@@ -19,19 +19,9 @@ _GONE = frozenset(
         "TIMEOUT",
     }
 )
-# States a requeued job can only be in once its previous restart finished
-# completing. Not COMPLETING, REQUEUED, STAGE_OUT, etc., which can still be
-# tearing down that previous restart.
-_MOVED_ON = _GONE | frozenset(
-    {
-        "CONFIGURING",
-        "PENDING",
-        "RUNNING",
-        "STOPPED",
-        "SUSPENDED",
-    }
-)
-_ENDED = _GONE | frozenset({"REQUEUED"})
+# States a later restart can only be in once the previous restart finished
+# completing (not COMPLETING, REQUEUED, STAGE_OUT, etc.).
+_MOVED_ON = _GONE | {"CONFIGURING", "PENDING", "RUNNING", "STOPPED", "SUSPENDED"}
 
 # The cluster the controller named, once it has: asked at most once a process.
 _cluster: str | None = None
@@ -98,22 +88,15 @@ def gone(cluster_name: str, job: str, restart: int) -> bool:
     # (Slurm 25.11.5 refuses -O JobIDRaw).
     try:
         queued = run(
-            "squeue",
-            "--all",
-            "--array",
-            "--noheader",
-            "-O",
-            "JobID: ,State: ,RestartCnt",
-            "-j",
-            job,
+            *("squeue", "--all", "--array", "--noheader"),
+            *("-O", "JobID: ,State: ,RestartCnt", "-j", job),
         )
     except subprocess.CalledProcessError as exc:
         # How the queue answers for a job it no longer remembers.
         if (exc.stdout or "").strip() or "Invalid job id" not in (exc.stderr or ""):
             raise
         queued = ""
-    queue_moved_on = False
-    queue_done = True
+    moved_on, queue_done = False, True
     for line in queued.splitlines():
         match line.split():
             case [job_id, state, restart_cnt] if restart_cnt.isdigit():
@@ -121,17 +104,12 @@ def gone(cluster_name: str, job: str, restart: int) -> bool:
                 if job_id != job:
                     continue
                 current = int(restart_cnt)
-                if current < restart:
+                if current < restart or state not in (
+                    _MOVED_ON if current > restart else _GONE
+                ):
                     return False
-                if current == restart:
-                    if state not in _GONE:
-                        return False
-                else:
-                    if state not in _MOVED_ON:
-                        return False
-                    queue_moved_on = True
-                    if state not in _GONE:
-                        queue_done = False
+                moved_on |= current > restart
+                queue_done &= state in _GONE
             case _:
                 raise ValueError(f"unexpected squeue output: {line!r}")
     # -D: a requeued job has a row for each time it ran.
@@ -139,41 +117,24 @@ def gone(cluster_name: str, job: str, restart: int) -> bool:
         *("sacct", "-D", "-X", "--noheader", "--parsable2"),
         *("-o", "JobIDRaw,Restarts,State,Reason", "-j", job),
     )
-    rows: list[tuple[int, str, str]] = []
+    rows: list[tuple[int, str]] = []
     for line in accounted.splitlines():
         match line.split("|", 3):
             case [raw_id, row_restarts, state, reason] if row_restarts.isdigit():
                 if raw_id != job:
                     continue
-                rows.append((int(row_restarts), state.partition(" ")[0], reason))
+                # Accounting ended the job while a process could not be killed.
+                if "kill task failed" in reason.lower():
+                    state = ""
+                rows.append((int(row_restarts), state.partition(" ")[0]))
             case _:
                 raise ValueError(f"unexpected sacct output: {line!r}")
-
-    def clean(state: str, reason: str) -> bool:
-        # "kill task failed": accounting ended the job while a process could not
-        # be killed.
-        return state in _ENDED and "kill task failed" not in reason.lower()
-
-    matching = [(state, reason) for n, state, reason in rows if n == restart]
-    if matching:
-        if not all(clean(state, reason) for state, reason in matching):
-            return False
-        # A REQUEUED row alone is only an end once Slurm shows a later restart
-        # (in the queue or accounting); otherwise accounting may be lagging
-        # behind the run that followed.
-        return (
-            any(state in _GONE for state, _ in matching)
-            or queue_moved_on
-            or any(n > restart for n, _, _ in rows)
-        )
-    # Slurm occasionally stamps a requeued run's accounting row with the
-    # incremented Restarts count (greatest(restart_cnt, ...)), leaving no row
-    # at ``restart``. Once the whole job has ended cleanly past ``restart``, it
-    # is gone too.
-    return (
-        queue_done
-        and bool(rows)
-        and max(n for n, _, _ in rows) > restart
-        and all(clean(state, reason) for _, state, reason in rows)
-        and any(state in _GONE for _, state, _ in rows)
-    )
+    clean = _GONE | {"REQUEUED"}
+    has_later = any(n > restart for n, _ in rows)
+    if matched := {s for n, s in rows if n == restart}:
+        # A REQUEUED row alone is only an end once Slurm shows a later restart.
+        return matched <= clean and (bool(matched & _GONE) or moved_on or has_later)
+    # Slurm occasionally stamps a requeued run's row with the incremented
+    # Restarts count (greatest(restart_cnt, ...)), leaving no row at ``restart``.
+    states = {s for _, s in rows}
+    return queue_done and has_later and states <= clean and bool(states & _GONE)

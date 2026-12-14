@@ -273,30 +273,22 @@ def test_a_job_the_queue_lists_as_anything_else_is_not_gone(
 @pytest.mark.parametrize(
     ("restart", "queued", "accounted"),
     [
-        (0, _failed("squeue", FORGOTTEN), ""),  # accounting is behind the queue
-        (0, _failed("squeue", FORGOTTEN), "123|0|NODE_FAIL|None\n"),
-        (0, _failed("squeue", FORGOTTEN), "123|0|BOOT_FAIL|None\n"),
-        (0, _failed("squeue", FORGOTTEN), "123|0|COMPLETED|Kill task failed\n"),
-        (
-            0,
-            _failed("squeue", FORGOTTEN),
-            "123|0|FAILED|kill task failed on node jagupard26\n",
-        ),
-        (0, _failed("squeue", FORGOTTEN), "123|0|RUNNING|None\n"),
-        (0, _failed("squeue", FORGOTTEN), "123|0|PENDING|None\n"),
+        (0, None, ""),  # accounting is behind the queue
+        (0, None, "123|0|NODE_FAIL|None\n"),
+        (0, None, "123|0|BOOT_FAIL|None\n"),
+        (0, None, "123|0|COMPLETED|Kill task failed\n"),
+        (0, None, "123|0|FAILED|kill task failed on node jagupard26\n"),
+        (0, None, "123|0|RUNNING|None\n"),
+        (0, None, "123|0|PENDING|None\n"),
         # Requeued, and the row of the run that followed is not there yet.
-        (0, _failed("squeue", FORGOTTEN), "123|0|REQUEUED|None\n"),
-        (1, _failed("squeue", FORGOTTEN), "123|1|REQUEUED|None\n"),
-        (1, _failed("squeue", FORGOTTEN), "123|0|REQUEUED|None\n123|1|RUNNING|None\n"),
-        (
-            0,
-            _failed("squeue", FORGOTTEN),
-            "123|0|NODE_FAIL|None\n123|1|COMPLETED|None\n",
-        ),
-        (0, _failed("squeue", FORGOTTEN), "123|0|SOMETHING_NEW|None\n"),
-        (0, _failed("squeue", FORGOTTEN), "124|0|COMPLETED|None\n"),  # another job only
+        (0, None, "123|0|REQUEUED|None\n"),
+        (1, None, "123|1|REQUEUED|None\n"),
+        (1, None, "123|0|REQUEUED|None\n123|1|RUNNING|None\n"),
+        (0, None, "123|0|NODE_FAIL|None\n123|1|COMPLETED|None\n"),
+        (0, None, "123|0|SOMETHING_NEW|None\n"),
+        (0, None, "124|0|COMPLETED|None\n"),  # another job's row only
         # Accounting is behind a later restart: only an earlier restart's row exists.
-        (1, _failed("squeue", FORGOTTEN), "123|0|COMPLETED|None\n"),
+        (1, None, "123|0|COMPLETED|None\n"),
         # Queue moved on to restart 1, but restart 0 ended uncleanly or accounting lags.
         (0, "123 RUNNING 1\n", "123|0|NODE_FAIL|None\n123|1|RUNNING|BeginTime\n"),
         (
@@ -309,22 +301,17 @@ def test_a_job_the_queue_lists_as_anything_else_is_not_gone(
         # Slurm bumped Restarts onto run 0's row, while run 1 is still active
         # or ended uncleanly.
         (0, "123 RUNNING 1\n", "123|1|REQUEUED|None\n123|1|RUNNING|None\n"),
-        (
-            0,
-            _failed("squeue", FORGOTTEN),
-            "123|1|NODE_FAIL|None\n123|1|COMPLETED|None\n",
-        ),
-        (
-            1,
-            _failed("squeue", FORGOTTEN),
-            "123|1|REQUEUED|None\n123|1|NODE_FAIL|None\n",
-        ),
+        (0, None, "123|1|NODE_FAIL|None\n123|1|COMPLETED|None\n"),
+        (1, None, "123|1|REQUEUED|None\n123|1|NODE_FAIL|None\n"),
     ],
 )
 def test_an_end_accounting_does_not_call_clean_is_not_gone(
-    restart: int, queued: str | Exception, accounted: str, answers: Answers
+    restart: int, queued: str | None, accounted: str, answers: Answers
 ) -> None:
-    answers(squeue=queued, sacct=accounted)
+    answers(
+        squeue=_failed("squeue", FORGOTTEN) if queued is None else queued,
+        sacct=accounted,
+    )
 
     assert not slurm.gone("sc", "123", restart)
 
