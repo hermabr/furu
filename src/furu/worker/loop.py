@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import assert_never
 
 from websockets.exceptions import ConnectionClosed
+from websockets.frames import CloseCode
 from websockets.sync.client import ClientConnection, connect
 
 from furu.logging import get_logger
@@ -46,13 +47,15 @@ def _start_job_thread(
     threading.Thread(target=run, name="furu-worker-job", daemon=True).start()
 
 
-def worker_loop(url: str) -> None:
-    """Run jobs from the manager at ``url``, then exit.
+def worker_loop(url: str) -> bool:
+    """Run jobs from the manager at ``url`` until the connection closes.
+
+    Returns whether the manager went away, rather than having no more work for
+    this worker. Either way the current job is finished first.
 
     The URL ends in ``/workers/<pool>/<worker>``, which is all that says who
-    this worker is. It never reconnects: when the connection drops it finishes
-    its current job and exits. Only a Slurm worker has output of its own, its
-    job's output file, and notes there what it ran.
+    this worker is. Only a Slurm worker has output of its own, its job's
+    output file, and notes there what it ran.
     """
     pool, worker = url.split("/")[-2:]
     own_output = pool.startswith("slurm:")
@@ -79,10 +82,7 @@ def worker_loop(url: str) -> None:
                     case None:
                         connected = False
                         if job is not None:
-                            note(
-                                "lost the manager; finishing %s, then exiting",
-                                job.label,
-                            )
+                            note("lost the manager; finishing %s", job.label)
                     case BaseException():
                         raise event
                     case messages.Job():
@@ -134,6 +134,11 @@ def worker_loop(url: str) -> None:
                                 connected = False
                     case _:
                         assert_never(event)
-        note("manager closed the connection; exiting")
+        # Only a manager with no more work for this worker closes normally; a
+        # shutdown says GOING_AWAY, a crash says ABNORMAL_CLOSURE, and a
+        # keepalive ping timeout (e.g. node reboot) says INTERNAL_ERROR.
+        lost = connection.close_code != CloseCode.NORMAL_CLOSURE
+        note("lost the manager" if lost else "manager closed the connection; exiting")
+        return lost
     finally:
         child_slot.close()

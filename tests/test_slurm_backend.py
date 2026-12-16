@@ -11,6 +11,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field, replace
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -33,7 +34,6 @@ from furu.provenance import (
 from furu.resources import Worker
 from furu.slurm_workers import SlurmWorkers, _Pool
 from furu.snapshot import CodeLocation
-from furu.worker import _cli
 from furu.worker.backends.slurm.backend import SlurmExport, SlurmWorkerBackend
 from furu.worker.backends.slurm.resources import (
     MemoryPerCpu,
@@ -43,15 +43,12 @@ from furu.worker.backends.slurm.resources import (
 )
 from furu.worker.messages import ErrorMessage, WarningMessage
 
-_URL = "ws://furu:secret-token@manager.cluster:1234"
-
 
 @dataclass
 class _StubManager:
     """Stands in for the Manager that Slurm workers ask for demand and report to."""
 
     demand_of: Callable[[], int] | int = 0
-    url: str = _URL
     notes: list[WarningMessage | ErrorMessage] = field(default_factory=list)
 
     def demand(self, key: str) -> int:
@@ -328,19 +325,16 @@ def test_slurm_workers_are_submitted_from_stdin_and_run_the_managers_furu(
         "--exclusive",
     ):
         assert arg in argv
-    assert "secret-token" not in json.dumps(argv)
 
     script = submitted["script"]
-    # The worker is started with no arguments: the URL says who it is.
-    worker = f"exec {sys.executable} -m furu.worker._cli\n"
+    # The worker is told where to find the manager, and who it is.
+    worker = (
+        f"exec {sys.executable} -m furu.worker._cli {tmp_path / 'address.json'} "
+        f'{key}/"${{SLURM_ARRAY_JOB_ID}}_${{SLURM_ARRAY_TASK_ID}}"\n'
+    )
     assert script.endswith(worker)
     assert script.index('echo "Hello" > /tmp/hey') < script.index(worker)
     assert script.index("unset VIRTUAL_ENV") < script.index(worker)
-    assert (
-        f"export {_cli.MANAGER_URL_ENV_VAR}={_URL}/workers/{key}/"
-        '"${SLURM_ARRAY_JOB_ID}_${SLURM_ARRAY_TASK_ID}"\n'
-    ) in script
-    assert script.count("secret-token") == 1  # in the environment, not argv
 
 
 @pytest.mark.skipif(shutil.which("bash") is None, reason="requires bash")
@@ -370,22 +364,16 @@ def test_slurm_worker_is_named_after_its_job(
         tmp_path, monkeypatch, _StubManager(), use_job_arrays=use_job_arrays
     )
     ((key, pool),) = workers._pools.items()
-    (export_line,) = [
-        line for line in pool.script.splitlines() if line.startswith("export ")
-    ]
+    name = pool.script.split()[-1]
     result = subprocess.run(
-        [
-            "bash",
-            "-c",
-            f'set -euo pipefail\n{export_line}\nprintf "%s" "${_cli.MANAGER_URL_ENV_VAR}"',
-        ],
+        ["bash", "-c", f"set -euo pipefail\nprintf %s {name}"],
         env={**os.environ, **environment},
         capture_output=True,
         text=True,
         check=True,
     )
 
-    assert result.stdout == f"{_URL}/workers/{key}/{expected}"
+    assert result.stdout == f"{key}/{expected}"
     assert workers.log(expected) == tmp_path / "workers" / f"{expected}.log"
 
 
@@ -610,6 +598,24 @@ def test_slurm_workers_cancel_newest_queued_workers_when_demand_drops(
     }
 
 
+def test_worker_of_an_earlier_manager_replaces_a_queued_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    record_file, active_file = _install_fake_slurm(tmp_path, monkeypatch)
+    workers = _workers(tmp_path, monkeypatch, _StubManager(1), use_job_arrays=False)
+    (key,) = workers._pools
+    workers._tick()
+    assert _job_ids(workers) == ["100"]
+
+    active_file.write_text("42 RUNNING\n100 PENDING\n")
+    workers.connected(key, "42")
+    workers.connected(key, "42")  # it can lose its connection and come back
+    workers._tick()
+
+    assert _job_ids(workers) == ["42"]
+    assert _read_records(record_file)[-1] == {"executable": "scancel", "argv": ["100"]}
+
+
 def test_slurm_workers_never_cancel_running_workers(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -765,7 +771,7 @@ class SlurmEndToEndLeaf(furu.Spec):
         return f"{self.value}:{os.environ['SLURM_JOB_ID']}"
 
 
-def test_create_on_slurm_goes_through_the_manager_to_a_worker(
+def test_create_on_slurm_goes_through_the_manager_to_a_worker_that_outlives_it(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     record_file, _active_file = _install_fake_slurm(tmp_path, monkeypatch)
@@ -778,18 +784,25 @@ def test_create_on_slurm_goes_through_the_manager_to_a_worker(
     )
     leaf = SlurmEndToEndLeaf(value=7)
     worker_dir = tmp_path / "manager" / "workers"
-
-    with Manager.serve(
+    address = tmp_path / "manager" / "address.json"
+    monkeypatch.setattr(
+        run_module,
+        "_connect_to_manager",
+        lambda: connect(json.loads(address.read_text())["url"], max_size=None),
+    )
+    serve = partial(
+        Manager.serve,
         listen_host="127.0.0.1",
         connect_host="127.0.0.1",
         manager_dir=tmp_path / "manager",
-    ) as manager:
-        monkeypatch.setattr(
-            run_module,
-            "_connect_to_manager",
-            lambda: connect(manager.url, max_size=None),
-        )
+    )
+
+    with serve():
         assert furu.create(leaf, on=[backend]) == "7:100"
+    # Slurm is full now: what the next manager submits never starts.
+    monkeypatch.delenv("FURU_FAKE_SLURM_LAUNCH")
+    with serve():
+        assert furu.create(SlurmEndToEndLeaf(value=9), on=[backend]) == "9:100"
         # A script that has its workers wait differently shares the pool: the
         # worker that waits takes its job.
         other = replace(backend, idle_timeout_seconds=0.2)
@@ -801,7 +814,7 @@ def test_create_on_slurm_goes_through_the_manager_to_a_worker(
             assert time.monotonic() < deadline
             time.sleep(0.05)
 
-    (argv,) = (record["argv"] for record in _sbatch_records(record_file))
+    argv = _sbatch_records(record_file)[0]["argv"]
     assert argv[:2] == ["--parsable", "--array=0-0"]
     assert f"--chdir={worker_dir}" in argv
     assert f"--job-name=f-{backend.pool_key.removeprefix('slurm:')}" in argv
