@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import subprocess
 import threading
 import time
@@ -31,6 +32,7 @@ from secrets import token_urlsafe
 from typing import assert_never
 
 from websockets.exceptions import ConnectionClosed
+from websockets.frames import CloseCode
 from websockets.protocol import State
 from websockets.sync.server import ServerConnection, basic_auth, serve
 
@@ -202,6 +204,15 @@ class Manager:
         thread = threading.Thread(target=server.serve_forever, name="furu-manager")
         thread.start()
         try:
+            if manager_dir is not None:
+                manager_dir.mkdir(parents=True, exist_ok=True)
+                # Publish in place. On NFS a file replaced by rename stays
+                # invisible to nodes that had it open.
+                address = manager_dir / "address.json"
+                fd = os.open(address, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                os.fchmod(fd, 0o600)
+                with os.fdopen(fd, "w", encoding="utf-8") as file:
+                    json.dump({"url": manager.url}, file)
             yield manager
         finally:
             with manager.lock:
@@ -561,14 +572,14 @@ class Manager:
         with self.lock:
             definition = self.last_asked.get(pool)
         if definition is None:
-            logger.warning("worker %s belongs to no pool here; closing", worker)
+            # A returning worker can beat the scripts that recreate its pool.
+            connection.close(CloseCode.TRY_AGAIN_LATER)
             return
         # A Slurm worker is named after its job, and so is its output file.
-        log = (
-            self.slurm.log(worker)
-            if self.slurm is not None and isinstance(definition, SlurmPool)
-            else None
-        )
+        log = None
+        if self.slurm is not None and isinstance(definition, SlurmPool):
+            self.slurm.connected(pool, worker)
+            log = self.slurm.log(worker)
         logger.debug("worker connected · %s", worker)
         while (lease := self._lease(connection, pool=pool)) is not None:
             job = lease.job
@@ -591,6 +602,9 @@ class Manager:
                 self._finish(lease, result)
                 self.lock.notify_all()
             self._flush()
+        if self.stopping:
+            # An idle handler can return before server.shutdown closes its socket.
+            connection.close(CloseCode.GOING_AWAY)
 
     def _finish(self, lease: _Lease, result: JobResult) -> None:
         """Apply how a job ended, and tell the scripts that asked for its specs.
@@ -700,6 +714,11 @@ class Manager:
         Unstarted specs go first, in the order they became ready. A stopped
         batch leads a job only when no unstarted spec can.
         """
+        # A returning Slurm worker and its replacement can both be running.
+        if isinstance(self.last_asked.get(pool), SlurmPool):
+            busy = sum(lease.pool == pool for lease in self.leases.values())
+            if not any(a.max_workers > busy for a in self.asked(pool)):
+                return None
         throttled = self._throttled()
         lead = next(
             (

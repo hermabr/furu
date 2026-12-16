@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import assert_never
 
 from websockets.exceptions import ConnectionClosed
+from websockets.frames import CloseCode
 from websockets.sync.client import ClientConnection, connect
 
 from furu.logging import get_logger
@@ -46,13 +47,10 @@ def _start_job_thread(
     threading.Thread(target=run, name="furu-worker-job", daemon=True).start()
 
 
-def worker_loop(url: str) -> None:
-    """Run jobs from the manager at ``url``, then exit.
+def worker_loop(url: str) -> int | None:
+    """Serve one connection, finishing any current job before returning its close code.
 
-    The URL ends in ``/workers/<pool>/<worker>``, which is all that says who
-    this worker is. It never reconnects: when the connection drops it finishes
-    its current job and exits. Only a Slurm worker has output of its own, its
-    job's output file, and notes there what it ran.
+    Jobs and results belong only to the connection that leased them.
     """
     pool, worker = url.split("/")[-2:]
     own_output = pool.startswith("slurm:")
@@ -80,7 +78,7 @@ def worker_loop(url: str) -> None:
                         connected = False
                         if job is not None:
                             note(
-                                "lost the manager; finishing %s, then exiting",
+                                "lost the manager, finishing %s",
                                 job.label,
                             )
                     case BaseException():
@@ -134,6 +132,8 @@ def worker_loop(url: str) -> None:
                                 connected = False
                     case _:
                         assert_never(event)
-        note("manager closed the connection; exiting")
+        if connection.close_code == CloseCode.NORMAL_CLOSURE:
+            note("manager closed the connection; exiting")
+        return connection.close_code
     finally:
         child_slot.close()

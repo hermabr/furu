@@ -43,15 +43,12 @@ from furu.worker.backends.slurm.resources import (
 )
 from furu.worker.messages import ErrorMessage, WarningMessage
 
-_URL = "ws://furu:secret-token@manager.cluster:1234"
-
 
 @dataclass
 class _StubManager:
     """Stands in for the Manager that Slurm workers ask for demand and report to."""
 
     demand_of: Callable[[], int] | int = 0
-    url: str = _URL
     notes: list[WarningMessage | ErrorMessage] = field(default_factory=list)
 
     def demand(self, key: str) -> int:
@@ -328,19 +325,19 @@ def test_slurm_workers_are_submitted_from_stdin_and_run_the_managers_furu(
         "--exclusive",
     ):
         assert arg in argv
-    assert "secret-token" not in json.dumps(argv)
 
     script = submitted["script"]
-    # The worker is started with no arguments: the URL says who it is.
+    # Even queued workers discover the current URL and token at startup.
     worker = f"exec {sys.executable} -m furu.worker._cli\n"
     assert script.endswith(worker)
     assert script.index('echo "Hello" > /tmp/hey') < script.index(worker)
     assert script.index("unset VIRTUAL_ENV") < script.index(worker)
+    assert f"export {_cli.ADDRESS_ENV_VAR}={tmp_path / 'address.json'}\n" in script
     assert (
-        f"export {_cli.MANAGER_URL_ENV_VAR}={_URL}/workers/{key}/"
+        f"export {_cli.WORKER_PATH_ENV_VAR}=/workers/{key}/"
         '"${SLURM_ARRAY_JOB_ID}_${SLURM_ARRAY_TASK_ID}"\n'
     ) in script
-    assert script.count("secret-token") == 1  # in the environment, not argv
+    assert "ws://" not in script
 
 
 @pytest.mark.skipif(shutil.which("bash") is None, reason="requires bash")
@@ -371,13 +368,15 @@ def test_slurm_worker_is_named_after_its_job(
     )
     ((key, pool),) = workers._pools.items()
     (export_line,) = [
-        line for line in pool.script.splitlines() if line.startswith("export ")
+        line
+        for line in pool.script.splitlines()
+        if line.startswith(f"export {_cli.WORKER_PATH_ENV_VAR}=")
     ]
     result = subprocess.run(
         [
             "bash",
             "-c",
-            f'set -euo pipefail\n{export_line}\nprintf "%s" "${_cli.MANAGER_URL_ENV_VAR}"',
+            f'set -euo pipefail\n{export_line}\nprintf "%s" "${_cli.WORKER_PATH_ENV_VAR}"',
         ],
         env={**os.environ, **environment},
         capture_output=True,
@@ -385,8 +384,34 @@ def test_slurm_worker_is_named_after_its_job(
         check=True,
     )
 
-    assert result.stdout == f"{_URL}/workers/{key}/{expected}"
+    assert result.stdout == f"/workers/{key}/{expected}"
     assert workers.log(expected) == tmp_path / "workers" / f"{expected}.log"
+
+
+def test_queued_worker_retries_an_unpublished_address_and_missing_pool(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    address = tmp_path / "address.json"
+    clock = [0.0]
+    attempts = []
+
+    def sleep(seconds: float) -> None:
+        attempts.append(address.read_text())
+        clock[0] += seconds
+        if len(attempts) == 1:
+            address.write_text(json.dumps({"url": manager.url}))
+
+    monkeypatch.setattr(
+        _cli, "time", SimpleNamespace(monotonic=lambda: clock[0], sleep=sleep)
+    )
+    monkeypatch.setattr(_cli, "_RECONNECT_TIMEOUT_S", 6.0)
+    with Manager.serve(
+        listen_host="127.0.0.1", connect_host="127.0.0.1", manager_dir=tmp_path
+    ) as manager:
+        assert _mode(address) == 0o600
+        address.write_text("")
+        _cli.slurm_worker(address, "/workers/slurm:absent/123")
+    assert attempts == ["", json.dumps({"url": manager.url})]
 
 
 def test_one_squeue_answers_for_the_array_and_plain_workers_of_every_pool(
@@ -553,6 +578,25 @@ def test_slurm_workers_follow_demand_up_to_what_it_asks(
     workers._tick()
     assert _job_ids(workers) == ["100", "101", "102"]
     assert len(_sbatch_records(record_file)) == 3
+
+
+def test_returning_worker_replaces_a_pending_submission(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    record_file, active_file = _install_fake_slurm(tmp_path, monkeypatch)
+    workers = _workers(tmp_path, monkeypatch, _StubManager(1))
+    (key,) = workers._pools
+    workers._tick()
+    active_file.write_text("99_0 RUNNING\n100_0 PENDING\n")
+    workers.connected(key, "99_0")
+    workers.connected(key, "99_0")
+    workers._tick()
+
+    assert _job_ids(workers) == ["99_0"]
+    assert _read_records(record_file)[-1] == {
+        "executable": "scancel",
+        "argv": ["100_0"],
+    }
 
 
 def test_slurm_workers_replace_workers_that_exit_without_failing(

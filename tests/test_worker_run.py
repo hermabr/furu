@@ -31,6 +31,7 @@ from furu.execution.manager import Manager, _Lease, _Script
 from furu.execution.run import Run
 from furu.execution.run_on_workers import run_on_workers
 from furu.logging import _display_path, _group_label
+from furu.slurm_workers import SlurmWorkers
 from furu.snapshot import CodeLocation
 from furu.storage import attempt_lock, events
 from furu.storage._layout import (
@@ -38,6 +39,7 @@ from furu.storage._layout import (
     execution_log_path_in,
     run_name,
 )
+from furu.worker import _cli
 from furu.worker.backends.local import LocalThreadWorkerBackend
 from furu.worker.backends.slurm.backend import SlurmWorkerBackend
 from furu.worker.backends.slurm.resources import SlurmResources
@@ -1515,12 +1517,12 @@ def test_worker_disconnect_fails_its_job_for_the_script() -> None:
 
 
 def test_a_lost_slurm_worker_is_warned_about_with_its_output_file(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     leaf = RunLeaf(value=1)
-    # A pool that starts no worker of its own: Slurm is never asked.
+    monkeypatch.setattr(SlurmWorkers, "_loop", lambda self: None)
     pool = SlurmWorkerBackend(
-        max_workers=0, resources=SlurmResources(cpus_per_worker=1)
+        max_workers=1, resources=SlurmResources(cpus_per_worker=1)
     ).pool()
 
     with (
@@ -1541,6 +1543,28 @@ def test_a_lost_slurm_worker_is_warned_about_with_its_output_file(
     # The worker said only its name, its job's id, which names its output too.
     (lost,) = [r for r in caplog.records if r.getMessage() == "lost 100_3 mid-job"]
     assert lost.__dict__["path"] == tmp_path / "workers" / "100_3.log"
+
+
+def test_returning_worker_cannot_exceed_the_pool_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(SlurmWorkers, "_loop", lambda self: None)
+    pool = SlurmWorkerBackend(
+        max_workers=1, resources=SlurmResources(cpus_per_worker=1)
+    ).pool()
+    with (
+        Manager.serve(
+            listen_host="127.0.0.1", connect_host="127.0.0.1", manager_dir=tmp_path
+        ) as manager,
+        _submit_over(manager, RunLeaf(value=1), RunLeaf(value=2), pool=pool),
+        _connect_worker(manager.url, worker="101") as busy,
+    ):
+        Job.model_validate_json(busy.recv(timeout=5))
+        with (
+            _connect_worker(manager.url, worker="100") as extra,
+            pytest.raises(ConnectionClosed),
+        ):
+            extra.recv(timeout=5)
 
 
 def test_worker_dropped_by_manager_shutdown_does_not_fail_its_job() -> None:
@@ -1902,7 +1926,7 @@ def test_worker_loop_cancel_kills_running_job(tmp_path: Path) -> None:
     assert not leaf.done
 
 
-def test_worker_finishes_its_job_after_losing_the_manager_then_exits(
+def test_local_worker_finishes_its_job_after_losing_the_manager_then_exits(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
     release_file = tmp_path / "go"
@@ -1917,7 +1941,55 @@ def test_worker_finishes_its_job_after_losing_the_manager_then_exits(
         worker_loop(f"{url}/workers/cpu/test-worker")
 
     assert leaf.done
-    assert (
-        f"lost the manager; finishing {leaf.object_id}, then exiting" in caplog.messages
-    )
+    assert f"lost the manager, finishing {leaf.object_id}" in caplog.messages
     assert "manager closed the connection; exiting" in caplog.messages
+
+
+@pytest.mark.parametrize("busy", [True, False], ids=["busy", "idle"])
+def test_slurm_worker_rejoins_a_restarted_manager(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, busy: bool
+) -> None:
+    # Only the original worker can pick up the second job.
+    monkeypatch.setattr(SlurmWorkers, "_loop", lambda self: None)
+    monkeypatch.setattr(_cli, "_RETRY_INTERVAL_S", 0.02)
+    monkeypatch.setattr(_cli, "_RECONNECT_TIMEOUT_S", 5.0)
+    pool = SlurmWorkerBackend(
+        max_workers=1, resources=SlurmResources(cpus_per_worker=1)
+    ).pool()
+    release = tmp_path / "go"
+    leaf = GatedRunLeaf(value=1, release_file=str(release))
+    if not busy:
+        release.touch()
+    worker = threading.Thread(
+        target=_cli.slurm_worker,
+        args=(tmp_path / "address.json", "/workers/cpu/100_0"),
+        daemon=True,
+    )
+    with (
+        Manager.serve(
+            listen_host="127.0.0.1", connect_host="127.0.0.1", manager_dir=tmp_path
+        ) as first,
+        _submit_over(first, leaf, pool=pool) as script,
+    ):
+        worker.start()
+        if not busy:
+            assert _received(script) == _result([leaf], JobCompletedResult())
+        deadline = time.monotonic() + 5
+        while not (first.leases if busy else first.idle):
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+
+    other = RunLeaf(value=2)
+    with (
+        Manager.serve(
+            listen_host="127.0.0.1", connect_host="127.0.0.1", manager_dir=tmp_path
+        ) as second,
+        _submit_over(
+            second, other, pool=pool.model_copy(update={"idle_timeout_seconds": 0.0})
+        ) as script,
+    ):
+        release.touch()
+        assert _received(script) == _result([other], JobCompletedResult())
+        worker.join(timeout=2)
+        assert not worker.is_alive()
+    assert leaf.done and other.done
