@@ -10,6 +10,8 @@ import textwrap
 import threading
 import time
 from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import AbstractContextManager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -43,15 +45,12 @@ from furu.worker.backends.slurm.resources import (
 )
 from furu.worker.messages import ErrorMessage, WarningMessage
 
-_URL = "ws://furu:secret-token@manager.cluster:1234"
-
 
 @dataclass
 class _StubManager:
     """Stands in for the Manager that Slurm workers ask for demand and report to."""
 
     demand_of: Callable[[], int] | int = 0
-    url: str = _URL
     notes: list[WarningMessage | ErrorMessage] = field(default_factory=list)
 
     def demand(self, key: str) -> int:
@@ -92,7 +91,7 @@ def _workers(
         "threading",
         SimpleNamespace(Thread=NoopThread, Event=threading.Event),
     )
-    workers = SlurmWorkers(cast(Any, manager), tmp_path / "workers")
+    workers = SlurmWorkers(cast(Any, manager), tmp_path)
     _add(workers, **overrides)
     return workers
 
@@ -328,19 +327,17 @@ def test_slurm_workers_are_submitted_from_stdin_and_run_the_managers_furu(
         "--exclusive",
     ):
         assert arg in argv
-    assert "secret-token" not in json.dumps(argv)
 
     script = submitted["script"]
-    # The worker is started with no arguments: the URL says who it is.
-    worker = f"exec {sys.executable} -m furu.worker._cli\n"
+    # The worker reads the manager's URL and token from address.json.
+    worker = (
+        f"exec {sys.executable} -m furu.worker._cli "
+        f"{tmp_path / 'address.json'} {key} "
+        '"${SLURM_ARRAY_JOB_ID}_${SLURM_ARRAY_TASK_ID}"\n'
+    )
     assert script.endswith(worker)
     assert script.index('echo "Hello" > /tmp/hey') < script.index(worker)
     assert script.index("unset VIRTUAL_ENV") < script.index(worker)
-    assert (
-        f"export {_cli.MANAGER_URL_ENV_VAR}={_URL}/workers/{key}/"
-        '"${SLURM_ARRAY_JOB_ID}_${SLURM_ARRAY_TASK_ID}"\n'
-    ) in script
-    assert script.count("secret-token") == 1  # in the environment, not argv
 
 
 @pytest.mark.skipif(shutil.which("bash") is None, reason="requires bash")
@@ -370,22 +367,21 @@ def test_slurm_worker_is_named_after_its_job(
         tmp_path, monkeypatch, _StubManager(), use_job_arrays=use_job_arrays
     )
     ((key, pool),) = workers._pools.items()
-    (export_line,) = [
-        line for line in pool.script.splitlines() if line.startswith("export ")
+    (exec_line,) = [
+        line for line in pool.script.splitlines() if line.startswith("exec ")
     ]
+    probe = exec_line.replace(
+        f"exec {sys.executable} -m furu.worker._cli ", "printf '%s\\n' "
+    )
     result = subprocess.run(
-        [
-            "bash",
-            "-c",
-            f'set -euo pipefail\n{export_line}\nprintf "%s" "${_cli.MANAGER_URL_ENV_VAR}"',
-        ],
+        ["bash", "-c", f"set -euo pipefail\n{probe}"],
         env={**os.environ, **environment},
         capture_output=True,
         text=True,
         check=True,
     )
 
-    assert result.stdout == f"{_URL}/workers/{key}/{expected}"
+    assert result.stdout.splitlines() == [str(tmp_path / "address.json"), key, expected]
     assert workers.log(expected) == tmp_path / "workers" / f"{expected}.log"
 
 
@@ -610,6 +606,24 @@ def test_slurm_workers_cancel_newest_queued_workers_when_demand_drops(
     }
 
 
+def test_worker_of_an_earlier_manager_replaces_a_queued_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    record_file, active_file = _install_fake_slurm(tmp_path, monkeypatch)
+    workers = _workers(tmp_path, monkeypatch, _StubManager(1), use_job_arrays=False)
+    (key,) = workers._pools
+    workers._tick()
+    assert _job_ids(workers) == ["100"]
+
+    active_file.write_text("42 RUNNING\n100 PENDING\n")
+    workers.connected(key, "42")
+    workers.connected(key, "42")  # it can lose its connection and come back
+    workers._tick()
+
+    assert _job_ids(workers) == ["42"]
+    assert _read_records(record_file)[-1] == {"executable": "scancel", "argv": ["100"]}
+
+
 def test_slurm_workers_never_cancel_running_workers(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -809,6 +823,77 @@ def test_create_on_slurm_goes_through_the_manager_to_a_worker(
     assert [path.name for path in worker_dir.iterdir()] == ["100_0.log"]
 
 
+class GatedSlurmLeaf(furu.Spec):
+    gate: str
+
+    def create(self) -> str:
+        Path(self.gate, "started").touch()
+        deadline = time.monotonic() + 60
+        while not Path(self.gate, "open").exists():
+            assert time.monotonic() < deadline
+            time.sleep(0.02)
+        return os.environ["SLURM_JOB_ID"]
+
+
+def test_a_slurm_worker_outlives_its_manager_and_works_for_the_next(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    records, active = _install_fake_slurm(tmp_path, monkeypatch)
+    monkeypatch.setenv("FURU_FAKE_SLURM_LAUNCH", "1")
+    monkeypatch.setattr(run_module, "_prepare_snapshot", lambda _: CodeLocation.here())
+    monkeypatch.setattr(workers_module, "_POLL_INTERVAL_S", 0.1)
+    # Bound the scripts' retries too, so a failed test can join their threads.
+    address = tmp_path / "manager" / "address.json"
+    monkeypatch.setattr(_cli, "_RETRY_INTERVAL_S", 0.1)
+    monkeypatch.setattr(_cli, "_FIND_MANAGER_S", 10.0)
+    monkeypatch.setattr(
+        run_module, "_connect_to_manager", lambda: _cli._find_manager(address, "")
+    )
+    backend = _slurm_backend(
+        max_workers=1,
+        resources=SlurmResources(cpus_per_worker=1),
+        idle_timeout_seconds=1.0,
+    )
+
+    def serve() -> AbstractContextManager[Manager]:
+        return Manager.serve(
+            listen_host="127.0.0.1",
+            connect_host="127.0.0.1",
+            manager_dir=address.parent,
+        )
+
+    def wait_until(condition: Callable[[], bool]) -> None:
+        deadline = time.monotonic() + 30
+        while not condition():
+            assert time.monotonic() < deadline
+            time.sleep(0.02)
+
+    with ThreadPoolExecutor() as pool:
+        with serve():
+            running = pool.submit(
+                furu.create, GatedSlurmLeaf(gate=str(tmp_path)), on=[backend]
+            )
+            wait_until((tmp_path / "started").exists)
+        # From here on Slurm is full: what the next manager submits stays queued.
+        monkeypatch.delenv("FURU_FAKE_SLURM_LAUNCH")
+        monkeypatch.setenv("FURU_FAKE_SLURM_PENDING", "1")
+        with serve() as manager:
+            queued = pool.submit(furu.create, SlurmEndToEndLeaf(value=9), on=[backend])
+            wait_until(
+                lambda: len(manager.scripts) == 2 and "101_0" in active.read_text()
+            )
+            (tmp_path / "open").touch()
+            assert queued.result(timeout=30) == "9:100"
+            assert running.result(timeout=30) == "100"
+            assert manager.slurm is not None
+            log = manager.slurm.log("100_0")
+            wait_until(
+                lambda: "manager closed the connection; exiting" in log.read_text()
+            )
+    assert "lost the manager; looking for the next one" in log.read_text()
+    assert {"executable": "scancel", "argv": ["101_0"]} in _read_records(records)
+
+
 # --- fake Slurm ----------------------------------------------------------------------
 
 
@@ -867,11 +952,11 @@ def _install_fake_slurm(
         array_args = [arg for arg in sys.argv[1:] if arg.startswith("--array=0-")]
         array_end = int(array_args[-1].removeprefix("--array=0-")) if array_args else None
         task_ids = range(array_end + 1) if array_end is not None else [None]
+        state = " PENDING" if os.environ.get("FURU_FAKE_SLURM_PENDING") else ""
         with open(active_file, "a", encoding="utf-8") as file:
             for task_id in task_ids:
-                file.write(
-                    f"{job_id}_{task_id}\\n" if task_id is not None else f"{job_id}\\n"
-                )
+                name = f"{job_id}_{task_id}" if task_id is not None else str(job_id)
+                file.write(f"{name}{state}\\n")
 
         if os.environ.get("FURU_FAKE_SLURM_LAUNCH"):
             # Start each worker for real, as Slurm would on a compute node.
