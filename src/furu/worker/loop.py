@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import queue
 import threading
 import time
@@ -7,13 +8,18 @@ import traceback
 from pathlib import Path
 from typing import assert_never
 
-from websockets.exceptions import ConnectionClosed
+from websockets.exceptions import ConnectionClosed, InvalidHandshake
+from websockets.frames import CloseCode
 from websockets.sync.client import ClientConnection, connect
 
 from furu.logging import get_logger
 from furu.utils import format_duration
 from furu.worker import messages
 from furu.worker.execute import ChildSlot
+
+# How long a Slurm worker without a manager looks for one, and how often.
+_FIND_MANAGER_S = 60.0
+_RETRY_INTERVAL_S = 3.0
 
 type _Event = messages.ServerMessage | messages.JobResult | BaseException | None
 
@@ -46,15 +52,44 @@ def _start_job_thread(
     threading.Thread(target=run, name="furu-worker-job", daemon=True).start()
 
 
-def worker_loop(url: str) -> None:
-    """Run jobs from the manager at ``url``, then exit.
+def run_slurm_worker(address: Path, name: str) -> None:
+    """Run jobs as ``name``, ``<pool>/<worker>``, until a manager has no more.
 
-    The URL ends in ``/workers/<pool>/<worker>``, which is all that says who
-    this worker is. It never reconnects: when the connection drops it finishes
-    its current job and exits. Only a Slurm worker has output of its own, its
-    job's output file, and notes there what it ran.
+    ``address`` is where the running manager publishes its URL. A worker whose
+    manager goes away keeps its Slurm job and works for the next one.
     """
-    pool, worker = url.split("/")[-2:]
+    while worker_loop(_find_manager(address, name)):
+        get_logger(name.rpartition("/")[2]).info(
+            "lost the manager; looking for the next one", extra={"path": address}
+        )
+
+
+def _find_manager(address: Path, name: str) -> ClientConnection:
+    deadline = time.monotonic() + _FIND_MANAGER_S
+    while True:
+        try:
+            url = json.loads(address.read_text(encoding="utf-8"))["url"]
+            return connect(f"{url}/workers/{name}", max_size=None)
+        except (OSError, ValueError, InvalidHandshake) as exc:  # not up yet
+            if time.monotonic() >= deadline:
+                raise TimeoutError(
+                    f"no furu manager answered at {address} for {_FIND_MANAGER_S:.0f}s"
+                ) from exc
+        time.sleep(_RETRY_INTERVAL_S)
+
+
+def worker_loop(connection: ClientConnection) -> bool:
+    """Run jobs from the manager at the other end until the connection closes.
+
+    Returns whether the manager went away, rather than having no more work for
+    this worker. Either way the current job is finished first.
+
+    The path connected to ends in ``/workers/<pool>/<worker>``, which is all
+    that says who this worker is. Only a Slurm worker has output of its own,
+    its job's output file, and notes there what it ran.
+    """
+    assert connection.request is not None
+    pool, worker = connection.request.path.split("/")[-2:]
     own_output = pool.startswith("slurm:")
     logger = get_logger(worker)
     note = logger.info if own_output else logger.debug
@@ -66,7 +101,7 @@ def worker_loop(url: str) -> None:
     execution_log: Path | None = None
     connected = True
     try:
-        with connect(url, max_size=None) as connection:
+        with connection:
             threading.Thread(
                 target=_read_messages,
                 args=(connection, events),
@@ -79,10 +114,7 @@ def worker_loop(url: str) -> None:
                     case None:
                         connected = False
                         if job is not None:
-                            note(
-                                "lost the manager; finishing %s, then exiting",
-                                job.label,
-                            )
+                            note("lost the manager; finishing %s", job.label)
                     case BaseException():
                         raise event
                     case messages.Job():
@@ -134,6 +166,10 @@ def worker_loop(url: str) -> None:
                                 connected = False
                     case _:
                         assert_never(event)
+        # A manager that stops says it is going away; one that dies says nothing.
+        if connection.close_code in (CloseCode.GOING_AWAY, CloseCode.ABNORMAL_CLOSURE):
+            return True
         note("manager closed the connection; exiting")
+        return False
     finally:
         child_slot.close()
