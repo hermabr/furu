@@ -11,13 +11,13 @@ import threading
 import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field, replace
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
 from gitrepo import init_repo
-from websockets.sync.client import connect
 
 import furu
 import furu.execution.run_on_workers as run_module
@@ -33,6 +33,7 @@ from furu.provenance import (
 from furu.resources import Worker
 from furu.slurm_workers import SlurmWorkers, _Pool
 from furu.snapshot import CodeLocation
+from furu.testing import override_config
 from furu.worker import _cli
 from furu.worker.backends.slurm.backend import SlurmExport, SlurmWorkerBackend
 from furu.worker.backends.slurm.resources import (
@@ -43,15 +44,12 @@ from furu.worker.backends.slurm.resources import (
 )
 from furu.worker.messages import ErrorMessage, WarningMessage
 
-_URL = "ws://furu:secret-token@manager.cluster:1234"
-
 
 @dataclass
 class _StubManager:
     """Stands in for the Manager that Slurm workers ask for demand and report to."""
 
     demand_of: Callable[[], int] | int = 0
-    url: str = _URL
     notes: list[WarningMessage | ErrorMessage] = field(default_factory=list)
 
     def demand(self, key: str) -> int:
@@ -92,7 +90,7 @@ def _workers(
         "threading",
         SimpleNamespace(Thread=NoopThread, Event=threading.Event),
     )
-    workers = SlurmWorkers(cast(Any, manager), tmp_path / "workers")
+    workers = SlurmWorkers(cast(Any, manager), tmp_path)
     _add(workers, **overrides)
     return workers
 
@@ -328,19 +326,21 @@ def test_slurm_workers_are_submitted_from_stdin_and_run_the_managers_furu(
         "--exclusive",
     ):
         assert arg in argv
-    assert "secret-token" not in json.dumps(argv)
 
     script = submitted["script"]
-    # The worker is started with no arguments: the URL says who it is.
+    # Even queued workers discover the current URL and token at startup.
     worker = f"exec {sys.executable} -m furu.worker._cli\n"
     assert script.endswith(worker)
     assert script.index('echo "Hello" > /tmp/hey') < script.index(worker)
     assert script.index("unset VIRTUAL_ENV") < script.index(worker)
     assert (
-        f"export {_cli.MANAGER_URL_ENV_VAR}={_URL}/workers/{key}/"
+        f"export {_cli.MANAGER_ADDRESS_ENV_VAR}={tmp_path / 'address.json'}\n" in script
+    )
+    assert (
+        f"export {_cli.WORKER_ENV_VAR}={key}/"
         '"${SLURM_ARRAY_JOB_ID}_${SLURM_ARRAY_TASK_ID}"\n'
     ) in script
-    assert script.count("secret-token") == 1  # in the environment, not argv
+    assert "ws://" not in script
 
 
 @pytest.mark.skipif(shutil.which("bash") is None, reason="requires bash")
@@ -371,13 +371,15 @@ def test_slurm_worker_is_named_after_its_job(
     )
     ((key, pool),) = workers._pools.items()
     (export_line,) = [
-        line for line in pool.script.splitlines() if line.startswith("export ")
+        line
+        for line in pool.script.splitlines()
+        if line.startswith(f"export {_cli.WORKER_ENV_VAR}=")
     ]
     result = subprocess.run(
         [
             "bash",
             "-c",
-            f'set -euo pipefail\n{export_line}\nprintf "%s" "${_cli.MANAGER_URL_ENV_VAR}"',
+            f'set -euo pipefail\n{export_line}\nprintf "%s" "${_cli.WORKER_ENV_VAR}"',
         ],
         env={**os.environ, **environment},
         capture_output=True,
@@ -385,8 +387,21 @@ def test_slurm_worker_is_named_after_its_job(
         check=True,
     )
 
-    assert result.stdout == f"{_URL}/workers/{key}/{expected}"
+    assert result.stdout == f"{key}/{expected}"
     assert workers.log(expected) == tmp_path / "workers" / f"{expected}.log"
+
+
+@pytest.mark.parametrize("published", [None, "", '{"url": "ws://127.0.0.1:1"}'])
+def test_slurm_worker_gives_up_if_no_manager_answers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, published: str | None
+) -> None:
+    monkeypatch.setattr(_cli, "_FIND_MANAGER_S", 0.05)
+    monkeypatch.setattr(_cli, "_RETRY_INTERVAL_S", 0.01)
+    address = tmp_path / "address.json"
+    if published is not None:
+        address.write_text(published)
+    with pytest.raises(TimeoutError, match="no manager answered"):
+        _cli.run_slurm_worker(address, "slurm:abc/42")
 
 
 def test_one_squeue_answers_for_the_array_and_plain_workers_of_every_pool(
@@ -553,6 +568,25 @@ def test_slurm_workers_follow_demand_up_to_what_it_asks(
     workers._tick()
     assert _job_ids(workers) == ["100", "101", "102"]
     assert len(_sbatch_records(record_file)) == 3
+
+
+def test_returning_worker_replaces_a_pending_submission(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    record_file, active_file = _install_fake_slurm(tmp_path, monkeypatch)
+    workers = _workers(tmp_path, monkeypatch, _StubManager(1))
+    (key,) = workers._pools
+    workers._tick()
+    active_file.write_text("99_0 RUNNING\n100_0 PENDING\n")
+    workers.connected(key, "99_0")
+    workers.connected(key, "99_0")
+    workers._tick()
+
+    assert _job_ids(workers) == ["99_0"]
+    assert _read_records(record_file)[-1] == {
+        "executable": "scancel",
+        "argv": ["100_0"],
+    }
 
 
 def test_slurm_workers_replace_workers_that_exit_without_failing(
@@ -776,24 +810,29 @@ def test_create_on_slurm_goes_through_the_manager_to_a_worker(
         resources=SlurmResources(cpus_per_worker=1),
         idle_timeout_seconds=30.0,
     )
-    leaf = SlurmEndToEndLeaf(value=7)
-    worker_dir = tmp_path / "manager" / "workers"
-
-    with Manager.serve(
+    config = get_config().model_copy(update={"manager_dir": tmp_path / "manager"})
+    worker_dir = config.manager_version_dir / "workers"
+    serve = partial(
+        Manager.serve,
         listen_host="127.0.0.1",
         connect_host="127.0.0.1",
-        manager_dir=tmp_path / "manager",
-    ) as manager:
-        monkeypatch.setattr(
-            run_module,
-            "_connect_to_manager",
-            lambda: connect(manager.url, max_size=None),
-        )
-        assert furu.create(leaf, on=[backend]) == "7:100"
-        # A script that has its workers wait differently shares the pool: the
-        # worker that waits takes its job.
+        manager_dir=config.manager_version_dir,
+    )
+    with override_config(config), serve():
+        assert _mode(config.manager_version_dir / "address.json") == 0o600
+        assert furu.create(SlurmEndToEndLeaf(value=7), on=[backend]) == "7:100"
+
+    def wait_for_worker(workers: SlurmWorkers) -> None:
+        # A regression replaces the worker instead of hanging the test.
+        if not workers._stop_event.wait(timeout=15):
+            workers._tick()
+
+    monkeypatch.setattr(SlurmWorkers, "_loop", wait_for_worker)
+    with override_config(config), serve():
+        assert furu.create(SlurmEndToEndLeaf(value=8), on=[backend]) == "8:100"
+        # The worker can also serve a script asking for a shorter idle timeout.
         other = replace(backend, idle_timeout_seconds=0.2)
-        assert furu.create(SlurmEndToEndLeaf(value=8), on=[other]) == "8:100"
+        assert furu.create(SlurmEndToEndLeaf(value=9), on=[other]) == "9:100"
         # The worker now waits as that script asked, then the manager ends it.
         log = worker_dir / "100_0.log"
         deadline = time.monotonic() + 30
