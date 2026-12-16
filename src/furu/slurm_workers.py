@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING
 from furu import slurm
 from furu.logging import get_logger
 from furu.utils import format_duration
-from furu.worker._cli import MANAGER_URL_ENV_VAR
+from furu.worker._cli import MANAGER_ADDRESS_ENV_VAR, WORKER_PATH_ENV_VAR
 from furu.worker.messages import ErrorMessage, SlurmPool, WarningMessage
 
 if TYPE_CHECKING:
@@ -64,6 +64,9 @@ class _Pool:
     sbatch_args: tuple[str, ...]
     script: str
     job_ids: list[str] = field(default_factory=list)
+    # Workers that connected, maybe queued by an earlier manager: the next
+    # tick counts them.
+    joined: list[str] = field(default_factory=list)
     # "<job id> <state>" of each worker that failed since a job last completed.
     streak: list[str] = field(default_factory=list)
     streak_started: float = 0.0
@@ -95,7 +98,8 @@ class SlurmWorkers:
             if definition.use_job_arrays
             else ("${SLURM_JOB_ID}", "%j")
         )
-        url = f"{self._manager.url}/workers/{key}/"
+        # Where the manager publishes its URL, beside this directory.
+        address = shlex.quote(str(self._directory.parent / "address.json"))
         self._pools[key] = _Pool(
             key=key,
             use_job_arrays=definition.use_job_arrays,
@@ -107,15 +111,16 @@ class SlurmWorkers:
                 f"--output={self.log(output)}",
                 *definition.sbatch_args,
             ),
-            # Piped to sbatch, which keeps its own copy: no file of ours holds
-            # the token, and queued workers keep their manager's URL.
+            # Piped to sbatch, which keeps its own copy.
             script="#!/bin/bash\n"
             "set -euo pipefail\n"
             + "".join(f"{command}\n" for command in definition.pre_worker_commands)
             # Do not leak the manager's environment into the job's snapshot.
             + "unset VIRTUAL_ENV\n"
-            # All the worker is told: its pool, and its job's id for a name.
-            f'export {MANAGER_URL_ENV_VAR}={shlex.quote(url)}"{job_id}"\n'
+            # All the worker is told: where to find the running manager, its
+            # pool, and its job's id for a name.
+            f"export {MANAGER_ADDRESS_ENV_VAR}={address}\n"
+            f'export {WORKER_PATH_ENV_VAR}={shlex.quote(f"/workers/{key}/")}"{job_id}"\n'
             # Workers run the manager's own furu, wherever it came from.
             f"exec {shlex.quote(sys.executable)} -m furu.worker._cli\n",
         )
@@ -123,6 +128,10 @@ class SlurmWorkers:
     def log(self, worker: str) -> Path:
         """The output file of the worker named ``worker``."""
         return self._directory / f"{worker}.log"
+
+    def connected(self, key: str, worker: str) -> None:
+        """Worker ``worker`` of ``key`` connected: count it, whoever queued it."""
+        self._pools[key].joined.append(worker)
 
     def job_completed(self, key: str) -> None:
         """A job completed on a worker of ``key``: the pool is not failing."""
@@ -148,6 +157,10 @@ class SlurmWorkers:
 
     def _tick(self) -> None:
         pools = list(self._pools.values())
+        for pool in pools:
+            while pool.joined:
+                if (worker := pool.joined.pop()) not in pool.job_ids:
+                    pool.job_ids.append(worker)
         with self._retried(pools):
             states = _states([job_id for pool in pools for job_id in pool.job_ids])
             for pool in pools:
@@ -240,7 +253,7 @@ class SlurmWorkers:
             if self._stop_event.is_set():
                 return
             # One that times out may be queued anyway; such a worker still
-            # serves this pool, but goes uncounted until its idle timeout.
+            # serves this pool, but goes uncounted until it connects.
             submitted = slurm.run(
                 "sbatch",
                 "--parsable",
