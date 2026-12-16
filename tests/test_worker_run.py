@@ -14,6 +14,7 @@ from uuid import uuid4
 import pytest
 from pydantic import TypeAdapter, ValidationError
 from websockets.exceptions import ConnectionClosed, InvalidStatus
+from websockets.frames import CloseCode
 from websockets.protocol import State
 from websockets.sync.client import ClientConnection, connect
 from websockets.sync.server import ServerConnection, serve
@@ -1710,7 +1711,7 @@ def test_run_completes_later_resource_stages_on_local_workers() -> None:
 def test_run_fails_when_local_worker_crashes(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    def crashing_worker_loop(url: str) -> None:
+    def crashing_worker_loop(manager: object, *, pool: str, worker: str) -> None:
         raise RuntimeError("worker boom")
 
     monkeypatch.setattr(manager_module, "worker_loop", crashing_worker_loop)
@@ -1831,7 +1832,7 @@ def test_server_message_adapter_discriminates_job_and_cancel() -> None:
 
 def test_worker_loop_raises_when_manager_is_unavailable() -> None:
     with pytest.raises(OSError):
-        worker_loop("ws://127.0.0.1:1/workers/cpu/test-worker")
+        worker_loop("ws://127.0.0.1:1", pool="cpu", worker="test-worker")
 
 
 @pytest.mark.parametrize("pool", ["slurm:abc", "local:abc"])
@@ -1849,7 +1850,7 @@ def test_only_a_slurm_worker_notes_what_it_ran_in_its_own_output(
     )
 
     with _scripted_worker_server([job]) as server, _captured_furu_logs(caplog):
-        worker_loop(f"{server.server_url}/workers/{pool}/100_0")
+        worker_loop(server.server_url, pool=pool, worker="100_0")
 
         assert server.results == [JobCompletedResult()]
         # All a worker says of itself: it sends nothing but its jobs' results.
@@ -1879,7 +1880,7 @@ def test_worker_loop_does_not_swallow_keyboard_interrupt(
 
     with _scripted_worker_server([_job(RunLeaf(value=1))]) as server:
         with pytest.raises(KeyboardInterrupt):
-            worker_loop(f"{server.server_url}/workers/gpu/test-worker")
+            worker_loop(server.server_url, pool="gpu", worker="test-worker")
 
         assert server.results == []
 
@@ -1894,7 +1895,7 @@ def test_worker_loop_cancel_kills_running_job(tmp_path: Path) -> None:
         results.append(job_result_adapter.validate_json(connection.recv(timeout=10)))
 
     with _serve(handler) as url:
-        worker_loop(f"{url}/workers/cpu/test-worker")
+        worker_loop(url, pool="cpu", worker="test-worker")
 
     (result,) = results
     assert isinstance(result, JobFailedResult)
@@ -1914,10 +1915,161 @@ def test_worker_finishes_its_job_after_losing_the_manager_then_exits(
         release_file.touch()
 
     with _serve(handler) as url, _captured_furu_logs(caplog):
-        worker_loop(f"{url}/workers/cpu/test-worker")
+        worker_loop(url, pool="cpu", worker="test-worker")
 
     assert leaf.done
     assert (
         f"lost the manager; finishing {leaf.object_id}, then exiting" in caplog.messages
     )
     assert "manager closed the connection; exiting" in caplog.messages
+
+
+def test_slurm_worker_finishes_its_job_and_finds_a_new_manager(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr(loop_module, "_MANAGER_RETRY_INTERVAL_S", 0.05)
+    address = tmp_path / "address.json"
+    release_file = tmp_path / "go"
+    first = GatedRunLeaf(value=1, release_file=str(release_file))
+    second = RunLeaf(value=2)
+    second_results: list[JobResult] = []
+
+    def first_handler(connection: ServerConnection) -> None:
+        connection.send(_job(first).model_dump_json())
+        connection.close(CloseCode.GOING_AWAY)
+        release_file.touch()
+
+    def second_handler(connection: ServerConnection) -> None:
+        connection.send(_job(second).model_dump_json())
+        second_results.append(
+            job_result_adapter.validate_json(connection.recv(timeout=10))
+        )
+
+    with (
+        _serve(first_handler) as first_url,
+        _serve(second_handler) as second_url,
+        _captured_furu_logs(caplog),
+    ):
+        address.write_text(json.dumps({"url": first_url}))
+
+        def switch_manager() -> None:
+            while not release_file.exists():
+                time.sleep(0.01)
+            address.write_text(json.dumps({"url": second_url}))
+
+        switcher = threading.Thread(target=switch_manager)
+        switcher.start()
+        worker_loop(address, pool="slurm:abc", worker="100_0")
+        switcher.join(timeout=5)
+
+    assert first.done
+    assert second.done
+    assert second_results == [JobCompletedResult()]
+    assert f"lost the manager; finishing {first.object_id}" in caplog.messages
+    assert "lost the manager; looking for a new one" in caplog.messages
+    assert "manager closed the connection; exiting" in caplog.messages
+
+
+def test_idle_slurm_worker_reconnects_after_manager_goes_away(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(loop_module, "_MANAGER_RETRY_INTERVAL_S", 0.05)
+    address = tmp_path / "address.json"
+    leaf = RunLeaf(value=3)
+    results: list[JobResult] = []
+    disconnected = threading.Event()
+
+    def first_handler(connection: ServerConnection) -> None:
+        connection.close(CloseCode.GOING_AWAY)
+        disconnected.set()
+
+    def second_handler(connection: ServerConnection) -> None:
+        connection.send(_job(leaf).model_dump_json())
+        results.append(job_result_adapter.validate_json(connection.recv(timeout=10)))
+
+    with _serve(first_handler) as first_url, _serve(second_handler) as second_url:
+        address.write_text(json.dumps({"url": first_url}))
+
+        def switch_manager() -> None:
+            assert disconnected.wait(timeout=5)
+            time.sleep(0.05)
+            address.write_text(json.dumps({"url": second_url}))
+
+        switcher = threading.Thread(target=switch_manager)
+        switcher.start()
+        worker_loop(address, pool="slurm:abc", worker="100_0")
+        switcher.join(timeout=5)
+
+    assert leaf.done
+    assert results == [JobCompletedResult()]
+
+
+def test_slurm_worker_does_not_reconnect_after_normal_closure(
+    tmp_path: Path,
+) -> None:
+    address = tmp_path / "address.json"
+    connections = 0
+
+    def handler(connection: ServerConnection) -> None:
+        nonlocal connections
+        connections += 1
+
+    with _serve(handler) as url:
+        address.write_text(json.dumps({"url": url}))
+        worker_loop(address, pool="slurm:abc", worker="100_0")
+
+    assert connections == 1
+
+
+def test_slurm_worker_exits_cleanly_when_no_manager_appears(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr(loop_module, "_MANAGER_CONNECT_TIMEOUT_S", 0.15)
+    monkeypatch.setattr(loop_module, "_MANAGER_RETRY_INTERVAL_S", 0.03)
+    address = tmp_path / "address.json"
+    address.write_text(json.dumps({"url": "ws://127.0.0.1:1"}))
+
+    with _captured_furu_logs(caplog):
+        worker_loop(address, pool="slurm:abc", worker="100_0")
+
+    assert any(
+        msg.startswith("no manager after ") and msg.endswith("; exiting")
+        for msg in caplog.messages
+    )
+
+
+def test_restarted_manager_keeps_an_early_slurm_worker_until_its_script_arrives(
+    tmp_path: Path,
+) -> None:
+    leaf = RunLeaf(value=9)
+    pool_key = "slurm:early"
+    pool = SlurmWorkerBackend(
+        max_workers=0, resources=SlurmResources(cpus_per_worker=1)
+    ).pool()
+
+    with Manager.serve(
+        listen_host="127.0.0.1", connect_host="127.0.0.1", manager_dir=tmp_path
+    ) as manager:
+        worker = _connect_worker(manager.url, pool=pool_key, worker="100_0")
+        deadline = time.monotonic() + 5
+        while "100_0" not in manager.connected(pool_key):
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+
+        _, submit = _new_run([leaf], backends=(CPU_POOL,))
+        alone = {pool_key: Batch(batch="alone", cap=1)}
+        submit = submit.model_copy(
+            update={
+                "pools": {pool_key: pool},
+                "groups": [
+                    group.model_copy(update={"pools": alone}) for group in submit.groups
+                ],
+            }
+        )
+        with connect(manager.url, legacy=True) as script:
+            script.send(submit.model_dump_json())
+            job = Job.model_validate_json(worker.recv(timeout=5))
+            assert job.specs == [leaf.object_id]
+            worker.send(JobCompletedResult().model_dump_json())
+            assert _received(script) == _result([leaf], JobCompletedResult())
+        worker.close()

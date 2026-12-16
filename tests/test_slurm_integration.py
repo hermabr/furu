@@ -370,8 +370,8 @@ def _assert_worker_jobs_are_no_longer_active(
     query_job_ids = (
         {job_id.partition("_")[0] for job_id in job_ids} if use_job_arrays else job_ids
     )
-    # Workers exit once the manager closes their connection.
-    deadline = time.monotonic() + 30
+    # Workers exit once no new manager appears after the manager stops.
+    deadline = time.monotonic() + 90
     while True:
         result = subprocess.run(
             [

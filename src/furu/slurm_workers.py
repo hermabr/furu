@@ -17,7 +17,6 @@ from typing import TYPE_CHECKING
 from furu import slurm
 from furu.logging import get_logger
 from furu.utils import format_duration
-from furu.worker._cli import MANAGER_URL_ENV_VAR
 from furu.worker.messages import ErrorMessage, SlurmPool, WarningMessage
 
 if TYPE_CHECKING:
@@ -95,7 +94,7 @@ class SlurmWorkers:
             if definition.use_job_arrays
             else ("${SLURM_JOB_ID}", "%j")
         )
-        url = f"{self._manager.url}/workers/{key}/"
+        address = self._directory.parent / "address.json"
         self._pools[key] = _Pool(
             key=key,
             use_job_arrays=definition.use_job_arrays,
@@ -107,17 +106,17 @@ class SlurmWorkers:
                 f"--output={self.log(output)}",
                 *definition.sbatch_args,
             ),
-            # Piped to sbatch, which keeps its own copy: no file of ours holds
-            # the token, and queued workers keep their manager's URL.
+            # Piped to sbatch, which keeps its own copy. Workers read the
+            # current manager's URL and token from address.json, so queued and
+            # running workers both find a restarted manager.
             script="#!/bin/bash\n"
             "set -euo pipefail\n"
             + "".join(f"{command}\n" for command in definition.pre_worker_commands)
             # Do not leak the manager's environment into the job's snapshot.
             + "unset VIRTUAL_ENV\n"
-            # All the worker is told: its pool, and its job's id for a name.
-            f'export {MANAGER_URL_ENV_VAR}={shlex.quote(url)}"{job_id}"\n'
             # Workers run the manager's own furu, wherever it came from.
-            f"exec {shlex.quote(sys.executable)} -m furu.worker._cli\n",
+            + f"exec {shlex.quote(sys.executable)} -m furu.worker._cli "
+            f'{shlex.quote(str(address))} {shlex.quote(key)} "{job_id}"\n',
         )
 
     def log(self, worker: str) -> Path:
@@ -219,8 +218,10 @@ class SlurmWorkers:
                 )
                 pool.streak.clear()
 
-        # Nothing when no script that shares the pool is left.
-        to_spawn = self._manager.demand(pool.key) - len(pool.job_ids)
+        # Count workers connected now (including ones that survived a manager
+        # restart) alongside the Slurm jobs this manager submitted.
+        active = len(set(pool.job_ids) | self._manager.connected(pool.key))
+        to_spawn = self._manager.demand(pool.key) - active
         if to_spawn < 0:
             # The newest of the workers that have not started.
             queued = [j for j in reversed(pool.job_ids) if states.get(j) == "PENDING"]

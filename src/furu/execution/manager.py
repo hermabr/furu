@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import subprocess
 import threading
 import time
@@ -31,6 +32,7 @@ from secrets import token_urlsafe
 from typing import assert_never
 
 from websockets.exceptions import ConnectionClosed
+from websockets.frames import CloseCode
 from websockets.protocol import State
 from websockets.sync.server import ServerConnection, basic_auth, serve
 
@@ -75,6 +77,8 @@ logger = get_logger("manager")
 
 # How often an idle worker's handler checks that the worker is still there.
 _IDLE_CHECK_INTERVAL_S = 5.0
+# How long a Slurm worker from before a restart waits for a script to come back.
+_UNKNOWN_POOL_IDLE_TIMEOUT_S = 60.0
 # How often the working folder of a stopped batch is looked at again.
 _HELD_CHECK_INTERVAL_S = 30.0
 
@@ -172,6 +176,8 @@ class Manager:
     # them does not run, until a script asks for them again.
     gave_up: set[str] = field(default_factory=set)
     leases: dict[ServerConnection, _Lease] = field(default_factory=dict)
+    # Every connected worker: its pool and name.
+    workers: dict[ServerConnection, tuple[str, str]] = field(default_factory=dict)
     # The workers that wait for a job, longest first: their pool and since when.
     # And what the script that last asked for each pool asked of its workers:
     # a pool is started when it is first asked for.
@@ -202,6 +208,16 @@ class Manager:
         thread = threading.Thread(target=server.serve_forever, name="furu-manager")
         thread.start()
         try:
+            if manager_dir is not None:
+                manager_dir.mkdir(parents=True, exist_ok=True)
+                # Scripts and workers find the manager here. In place, not by
+                # rename: on NFS a file replaced by rename stays invisible to
+                # nodes that had it open.
+                address = manager_dir / "address.json"
+                fd = os.open(address, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                os.fchmod(fd, 0o600)
+                with os.fdopen(fd, "w", encoding="utf-8") as file:
+                    json.dump({"url": manager.url}, file)
             yield manager
         finally:
             with manager.lock:
@@ -238,6 +254,7 @@ class Manager:
         finally:
             with self.lock:
                 self.idle.pop(connection, None)
+                self.workers.pop(connection, None)
 
     def _flush(self) -> None:
         with self.lock:
@@ -441,7 +458,7 @@ class Manager:
 
     def _run_local_worker(self, pool: str, worker: str) -> None:
         try:
-            worker_loop(f"{self.url}/workers/{pool}/{worker}")
+            worker_loop(self.url, pool=pool, worker=worker)
         except Exception as exc:  # noqa: BLE001 -- fault barrier: fail the runs instead
             get_logger(worker).exception("local worker thread crashed")
             self.notify(
@@ -559,14 +576,24 @@ class Manager:
         self, connection: ServerConnection, *, pool: str, worker: str
     ) -> None:
         with self.lock:
+            stopping = self.stopping
             definition = self.last_asked.get(pool)
-        if definition is None:
+            accepted = not stopping and (
+                definition is not None or pool.startswith("slurm:")
+            )
+            if accepted:
+                self.workers[connection] = (pool, worker)
+        if stopping:
+            connection.close(CloseCode.GOING_AWAY)
+            return
+        if not accepted:
             logger.warning("worker %s belongs to no pool here; closing", worker)
             return
         # A Slurm worker is named after its job, and so is its output file.
         log = (
-            self.slurm.log(worker)
-            if self.slurm is not None and isinstance(definition, SlurmPool)
+            self.manager_dir / "workers" / f"{worker}.log"
+            if self.manager_dir is not None
+            and (isinstance(definition, SlurmPool) or pool.startswith("slurm:"))
             else None
         )
         logger.debug("worker connected · %s", worker)
@@ -591,6 +618,8 @@ class Manager:
                 self._finish(lease, result)
                 self.lock.notify_all()
             self._flush()
+        if self.stopping:
+            connection.close(CloseCode.GOING_AWAY)
 
     def _finish(self, lease: _Lease, result: JobResult) -> None:
         """Apply how a job ended, and tell the scripts that asked for its specs.
@@ -751,9 +780,20 @@ class Manager:
         idle = [worker for worker, (its, _) in self.idle.items() if its == pool]
         busy = sum(lease.pool == pool for lease in self.leases.values())
         rank = busy + len(idle) - idle.index(connection)
+        asked = self.asked(pool) or (
+            [self.last_asked[pool]] if pool in self.last_asked else []
+        )
+        if not asked:
+            # A Slurm worker from before a manager restart may connect before
+            # its scripts do; keep it briefly in case one comes back.
+            return (
+                _UNKNOWN_POOL_IDLE_TIMEOUT_S
+                + self.idle[connection][1]
+                - time.monotonic()
+            )
         waits = [
             a.idle_timeout_seconds if isinstance(a, SlurmPool) else math.inf
-            for a in self.asked(pool) or [self.last_asked[pool]]
+            for a in asked
             if a.max_workers >= rank
         ]
         return max(waits, default=0.0) + self.idle[connection][1] - time.monotonic()
@@ -880,6 +920,11 @@ class Manager:
                     logger.warning("%s", reason)
                     self.outbox.append((script, WarningMessage(reason=reason)))
         return specs
+
+    def connected(self, pool: str) -> set[str]:
+        """The names of the workers currently connected for ``pool``."""
+        with self.lock:
+            return {worker for its, worker in self.workers.values() if its == pool}
 
     def asked(self, pool: str) -> list[Pool]:
         """What each connected script asks of ``pool``'s workers, newest last."""
