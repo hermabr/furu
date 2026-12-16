@@ -4,7 +4,6 @@ Every test here runs a shared manager in this process, with local worker
 threads, and makes scripts find it through address.json as Slurm runs do.
 """
 
-import json
 import os
 import signal
 import subprocess
@@ -59,11 +58,10 @@ def _wait_until(condition: Callable[[], bool], *, timeout: float = 20.0) -> None
 @contextmanager
 def _manager(manager_dir: Path) -> Generator[Manager]:
     with _serve(
-        listen_host="127.0.0.1", connect_host="127.0.0.1", manager_dir=None
+        listen_host="127.0.0.1",
+        connect_host="127.0.0.1",
+        manager_dir=get_config().manager_version_dir,
     ) as manager:
-        address = get_config().manager_version_dir / "address.json"
-        address.parent.mkdir(exist_ok=True)
-        address.write_text(json.dumps({"url": manager.url}))
         yield manager
 
 

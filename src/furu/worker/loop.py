@@ -8,7 +8,8 @@ from pathlib import Path
 from typing import assert_never
 
 from websockets.exceptions import ConnectionClosed
-from websockets.sync.client import ClientConnection, connect
+from websockets.frames import CloseCode
+from websockets.sync.client import ClientConnection
 
 from furu.logging import get_logger
 from furu.utils import format_duration
@@ -46,15 +47,18 @@ def _start_job_thread(
     threading.Thread(target=run, name="furu-worker-job", daemon=True).start()
 
 
-def worker_loop(url: str) -> None:
-    """Run jobs from the manager at ``url``, then exit.
+def worker_loop(connection: ClientConnection) -> bool:
+    """Run jobs from the manager at the other end until the connection closes.
 
-    The URL ends in ``/workers/<pool>/<worker>``, which is all that says who
-    this worker is. It never reconnects: when the connection drops it finishes
-    its current job and exits. Only a Slurm worker has output of its own, its
-    job's output file, and notes there what it ran.
+    Returns whether the manager went away, rather than having no more work for
+    this worker. Either way the current job is finished first.
+
+    The path connected to ends in ``/workers/<pool>/<worker>``, which is all
+    that says who this worker is. Only a Slurm worker has output of its own,
+    its job's output file, and notes there what it ran.
     """
-    pool, worker = url.split("/")[-2:]
+    assert connection.request is not None
+    pool, worker = connection.request.path.split("/")[-2:]
     own_output = pool.startswith("slurm:")
     logger = get_logger(worker)
     note = logger.info if own_output else logger.debug
@@ -66,7 +70,7 @@ def worker_loop(url: str) -> None:
     execution_log: Path | None = None
     connected = True
     try:
-        with connect(url, max_size=None) as connection:
+        with connection:
             threading.Thread(
                 target=_read_messages,
                 args=(connection, events),
@@ -79,10 +83,7 @@ def worker_loop(url: str) -> None:
                     case None:
                         connected = False
                         if job is not None:
-                            note(
-                                "lost the manager; finishing %s, then exiting",
-                                job.label,
-                            )
+                            note("lost the manager; finishing %s", job.label)
                     case BaseException():
                         raise event
                     case messages.Job():
@@ -134,6 +135,11 @@ def worker_loop(url: str) -> None:
                                 connected = False
                     case _:
                         assert_never(event)
-        note("manager closed the connection; exiting")
+        # Only a manager with no more work for a worker closes normally: one that
+        # stops says it is going away, one that dies says nothing, and one that
+        # got no answer over a stalled network reports an error.
+        lost = connection.close_code != CloseCode.NORMAL_CLOSURE
+        note("lost the manager" if lost else "manager closed the connection; exiting")
+        return lost
     finally:
         child_slot.close()

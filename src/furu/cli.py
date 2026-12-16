@@ -1,8 +1,6 @@
 """The ``furu`` command: ``uvx furu@<version> manager``."""
 
 import argparse
-import json
-import os
 import socket
 import threading
 from collections.abc import Sequence
@@ -33,21 +31,17 @@ def main(argv: Sequence[str] | None = None) -> int:
             manager_dir=manager_dir,
         ) as manager,
     ):
-        # Scripts find the manager here. In place, not by rename: on NFS a
-        # file replaced by rename stays invisible to nodes that had it open.
-        address = manager_dir / "address.json"
-        fd = os.open(address, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        os.fchmod(fd, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as file:
-            json.dump({"url": manager.url}, file)
         logger.info(
             "manager listening on %s · furu %s",
             manager.url.rpartition("@")[2],
             version("furu"),
-            extra={"path": address},
+            extra={"path": manager_dir / "address.json"},
         )
         try:
             threading.Event().wait()
         except KeyboardInterrupt:
-            logger.info("stopping; pending workers are cancelled, running ones finish")
+            logger.info(
+                "stopping; pending workers are cancelled, running ones finish and "
+                "wait for the next manager"
+            )
     return 0

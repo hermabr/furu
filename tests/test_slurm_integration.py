@@ -99,6 +99,10 @@ def test_slurm_backend_runs_worker_job_end_to_end(
             lambda: run_module.connect(manager.url, max_size=None),
         )
         furu.build(final_tasks, on=[backend_a, backend_b])
+        # Before the manager stops: its workers would wait for the next one.
+        _wait_for_workers_to_exit(
+            a_job_name, b_job_name, timeout=worker_idle_timeout + 30
+        )
 
     results = {task.task_id: task.load_existing() for task in all_tasks}
 
@@ -185,11 +189,6 @@ def test_slurm_backend_runs_worker_job_end_to_end(
         assert len(b_worker_jobs) == B_WORKER_COUNT
         assert stage1_b_jobs <= root_b_jobs
         assert stage2_a_jobs <= pre_b_gate_a_jobs
-
-    _assert_worker_jobs_are_no_longer_active(
-        a_worker_jobs | b_worker_jobs,
-        use_job_arrays=use_job_arrays,
-    )
 
 
 def _build_workload(
@@ -362,25 +361,11 @@ def _worker_job_id(
     return f"{_str(result['slurm_array_job_id'])}_{_str(result['slurm_array_task_id'])}"
 
 
-def _assert_worker_jobs_are_no_longer_active(
-    job_ids: set[str],
-    *,
-    use_job_arrays: bool,
-) -> None:
-    query_job_ids = (
-        {job_id.partition("_")[0] for job_id in job_ids} if use_job_arrays else job_ids
-    )
-    # Workers exit once the manager closes their connection.
-    deadline = time.monotonic() + 30
+def _wait_for_workers_to_exit(*job_names: str, timeout: float) -> None:
+    deadline = time.monotonic() + timeout
     while True:
         result = subprocess.run(
-            [
-                "squeue",
-                "--noheader",
-                "--jobs",
-                ",".join(sorted(query_job_ids)),
-                *(("--array", "--format=%i") if use_job_arrays else ("--format=%A",)),
-            ],
+            ["squeue", "--noheader", f"--name={','.join(job_names)}"],
             check=True,
             capture_output=True,
             text=True,
