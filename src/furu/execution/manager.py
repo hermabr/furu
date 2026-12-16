@@ -576,19 +576,11 @@ class Manager:
         self, connection: ServerConnection, *, pool: str, worker: str
     ) -> None:
         with self.lock:
-            stopping = self.stopping
             definition = self.last_asked.get(pool)
-            accepted = not stopping and (
-                definition is not None or pool.startswith("slurm:")
-            )
-            if accepted:
-                self.workers[connection] = (pool, worker)
-        if stopping:
-            connection.close(CloseCode.GOING_AWAY)
-            return
-        if not accepted:
-            logger.warning("worker %s belongs to no pool here; closing", worker)
-            return
+            if definition is None and not pool.startswith("slurm:"):
+                logger.warning("worker %s belongs to no pool here; closing", worker)
+                return
+            self.workers[connection] = (pool, worker)
         # A Slurm worker is named after its job, and so is its output file.
         log = (
             self.manager_dir / "workers" / f"{worker}.log"
@@ -783,20 +775,14 @@ class Manager:
         asked = self.asked(pool) or (
             [self.last_asked[pool]] if pool in self.last_asked else []
         )
-        if not asked:
-            # A Slurm worker from before a manager restart may connect before
-            # its scripts do; keep it briefly in case one comes back.
-            return (
-                _UNKNOWN_POOL_IDLE_TIMEOUT_S
-                + self.idle[connection][1]
-                - time.monotonic()
-            )
         waits = [
             a.idle_timeout_seconds if isinstance(a, SlurmPool) else math.inf
             for a in asked
             if a.max_workers >= rank
         ]
-        return max(waits, default=0.0) + self.idle[connection][1] - time.monotonic()
+        # A Slurm worker from before a restart may connect before its scripts do.
+        wait = max(waits, default=0.0) if asked else _UNKNOWN_POOL_IDLE_TIMEOUT_S
+        return wait + self.idle[connection][1] - time.monotonic()
 
     def _job(self, specs: list[str]) -> Job:
         """The job that runs ``specs``: their lines and the lines their fields reach."""

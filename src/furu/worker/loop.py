@@ -1,12 +1,10 @@
 from __future__ import annotations
 
 import json
-import logging
 import queue
 import threading
 import time
 import traceback
-from dataclasses import dataclass
 from pathlib import Path
 from typing import assert_never
 
@@ -19,25 +17,13 @@ from furu.utils import format_duration
 from furu.worker import messages
 from furu.worker.execute import ChildSlot
 
-# How long a Slurm worker looks for a manager (at startup or after losing one)
-# before giving up and exiting, and how often it checks address.json.
 _MANAGER_CONNECT_TIMEOUT_S = 60.0
 _MANAGER_RETRY_INTERVAL_S = 3.0
 
-
-@dataclass(frozen=True, slots=True)
-class _Disconnected:
-    # Normal closure (1000) means the manager dismissed this worker (e.g. idle
-    # timeout); anything else means the manager went away or the link dropped.
-    dismissed: bool
+type _Event = messages.ServerMessage | messages.JobResult | BaseException
 
 
-type _Event = (
-    messages.ServerMessage | messages.JobResult | BaseException | _Disconnected
-)
-
-
-def _is_normal_closure(exc: ConnectionClosed) -> bool:
+def _normal_close(exc: ConnectionClosed) -> bool:
     return exc.rcvd is not None and exc.rcvd.code == CloseCode.NORMAL_CLOSURE
 
 
@@ -45,9 +31,7 @@ def _read_messages(connection: ClientConnection, events: queue.Queue[_Event]) ->
     try:
         while True:
             events.put(messages.server_message_adapter.validate_json(connection.recv()))
-    except ConnectionClosed as exc:
-        events.put(_Disconnected(dismissed=_is_normal_closure(exc)))
-    except Exception as exc:  # noqa: BLE001 -- re-raised on the main thread
+    except Exception as exc:  # noqa: BLE001 -- handled on the main thread
         events.put(exc)
 
 
@@ -69,51 +53,17 @@ def _start_job_thread(
     threading.Thread(target=run, name="furu-worker-job", daemon=True).start()
 
 
-def _connect_from_address(
-    address: Path,
-    *,
-    pool: str,
-    worker: str,
-    last_url: str | None,
-    deadline: float,
-    logger: logging.Logger,
-) -> tuple[ClientConnection, str] | None:
-    """Connect to the manager published in ``address``, retrying until ``deadline``."""
-    waiting = False
-    skipped_same = False
+def _connect(address: Path, path: str) -> ClientConnection | None:
+    """Connect to the manager in ``address``, retrying until the connect timeout."""
+    deadline = time.monotonic() + _MANAGER_CONNECT_TIMEOUT_S
     while True:
         try:
-            published = json.loads(address.read_text(encoding="utf-8"))
-            base_url = published["url"]
-            if not isinstance(base_url, str):
-                raise TypeError("manager url must be a string")
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
+            url = json.loads(address.read_text(encoding="utf-8"))["url"]
+            return connect(f"{url}{path}", max_size=None)
+        except (OSError, ValueError, KeyError, InvalidHandshake):
+            if time.monotonic() >= deadline:
                 return None
-            if base_url == last_url and not skipped_same:
-                # We just lost this manager; wait one retry interval before
-                # trying the same URL again, in case a new one is starting.
-                skipped_same = True
-                time.sleep(min(_MANAGER_RETRY_INTERVAL_S, remaining))
-                continue
-            connection = connect(
-                f"{base_url}/workers/{pool}/{worker}",
-                max_size=None,
-                open_timeout=min(10.0, remaining),
-            )
-            return connection, base_url
-        except (OSError, ValueError, KeyError, TypeError, InvalidHandshake) as exc:
-            if not waiting:
-                waiting = True
-                logger.warning(
-                    "waiting for a furu manager · %s",
-                    type(exc).__name__,
-                    extra={"path": address},
-                )
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                return None
-            time.sleep(min(_MANAGER_RETRY_INTERVAL_S, remaining))
+            time.sleep(_MANAGER_RETRY_INTERVAL_S)
 
 
 def worker_loop(manager: str | Path, *, pool: str, worker: str) -> None:
@@ -125,53 +75,31 @@ def worker_loop(manager: str | Path, *, pool: str, worker: str) -> None:
     closed the connection cleanly (idle timeout). Only a Slurm worker has
     output of its own, its job's output file, and notes there what it ran.
     """
+    path = f"/workers/{pool}/{worker}"
     own_output = pool.startswith("slurm:")
     logger = get_logger(worker)
     note = logger.info if own_output else logger.debug
     child_slot = ChildSlot(worker=worker)
     execution_log: Path | None = None
-    last_url: str | None = None
-    retry_deadline: float | None = None
     try:
         while True:
             if isinstance(manager, Path):
-                deadline = (
-                    retry_deadline
-                    if retry_deadline is not None
-                    else time.monotonic() + _MANAGER_CONNECT_TIMEOUT_S
-                )
-                found = _connect_from_address(
-                    manager,
-                    pool=pool,
-                    worker=worker,
-                    last_url=last_url,
-                    deadline=deadline,
-                    logger=logger,
-                )
-                if found is None:
+                connection = _connect(manager, path)
+                if connection is None:
                     note(
                         "no manager after %s; exiting",
                         format_duration(_MANAGER_CONNECT_TIMEOUT_S),
                     )
                     return
-                connection, base_url = found
-                if last_url is not None:
-                    note("connected to manager · %s", base_url.rpartition("@")[2])
-                last_url = base_url
-                session_started = time.monotonic()
             else:
-                connection = connect(
-                    f"{manager}/workers/{pool}/{worker}", max_size=None
-                )
-                session_started = 0.0
+                connection = connect(f"{manager}{path}", max_size=None)
 
-            ran_job = False
-            dismissed = False
             events: queue.Queue[_Event] = queue.Queue()
             job: messages.Job | None = None
             started = 0.0
             cancelled = threading.Event()  # replaced with each new job
             connected = True
+            dismissed = False
             with connection:
                 threading.Thread(
                     target=_read_messages,
@@ -182,9 +110,9 @@ def worker_loop(manager: str | Path, *, pool: str, worker: str) -> None:
                 while connected or job is not None:
                     event = events.get()
                     match event:
-                        case _Disconnected(dismissed=was_dismissed):
+                        case ConnectionClosed():
                             connected = False
-                            dismissed = was_dismissed
+                            dismissed = _normal_close(event)
                             if job is not None:
                                 note(
                                     "lost the manager; finishing %s"
@@ -197,7 +125,6 @@ def worker_loop(manager: str | Path, *, pool: str, worker: str) -> None:
                         case messages.Job():
                             assert job is None
                             job = event
-                            ran_job = True
                             started = time.monotonic()
                             if own_output:
                                 if job.execution_log != execution_log:
@@ -242,22 +169,13 @@ def worker_loop(manager: str | Path, *, pool: str, worker: str) -> None:
                                     )
                                 except ConnectionClosed as exc:
                                     connected = False
-                                    dismissed = _is_normal_closure(exc)
+                                    dismissed = _normal_close(exc)
                         case _:
                             assert_never(event)
             if not isinstance(manager, Path) or dismissed:
                 note("manager closed the connection; exiting")
                 return
-            # A connection that stayed open or ran a job gets a fresh timeout;
-            # an immediate disconnect keeps the current deadline so a stuck
-            # shutting-down manager cannot loop forever.
-            if (
-                ran_job
-                or time.monotonic() - session_started >= _MANAGER_RETRY_INTERVAL_S
-            ):
-                retry_deadline = None
-            elif retry_deadline is None:
-                retry_deadline = time.monotonic() + _MANAGER_CONNECT_TIMEOUT_S
             note("lost the manager; looking for a new one")
+            time.sleep(_MANAGER_RETRY_INTERVAL_S)
     finally:
         child_slot.close()
