@@ -423,7 +423,7 @@ class Manager:
                 if self.manager_dir is None:
                     raise RuntimeError("slurm pools need a shared furu manager")
                 if self.slurm is None:
-                    self.slurm = SlurmWorkers(self, self.manager_dir / "workers")
+                    self.slurm = SlurmWorkers(self, self.manager_dir)
                 self.slurm.add(key, definition)
             case LocalPool():
                 # Threads that stay until the manager closes.
@@ -564,11 +564,10 @@ class Manager:
             logger.warning("worker %s belongs to no pool here; closing", worker)
             return
         # A Slurm worker is named after its job, and so is its output file.
-        log = (
-            self.slurm.log(worker)
-            if self.slurm is not None and isinstance(definition, SlurmPool)
-            else None
-        )
+        log = None
+        if self.slurm is not None and isinstance(definition, SlurmPool):
+            self.slurm.connected(pool, worker)
+            log = self.slurm.log(worker)
         logger.debug("worker connected · %s", worker)
         while (lease := self._lease(connection, pool=pool)) is not None:
             job = lease.job

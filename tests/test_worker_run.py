@@ -1902,22 +1902,63 @@ def test_worker_loop_cancel_kills_running_job(tmp_path: Path) -> None:
     assert not leaf.done
 
 
-def test_worker_finishes_its_job_after_losing_the_manager_then_exits(
+def test_worker_finishes_its_job_after_losing_the_manager_then_serves_a_new_one(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
     release_file = tmp_path / "go"
     leaf = GatedRunLeaf(value=1, release_file=str(release_file))
+    address = tmp_path / "address.json"
 
-    def handler(connection: ServerConnection) -> None:
+    other = RunLeaf(value=2)
+
+    def lost(connection: ServerConnection) -> None:
         connection.send(_job(leaf).model_dump_json())
         connection.close()
+        # A new manager starts while the job runs.
+        address.write_text(json.dumps({"url": new.server_url}))
         release_file.touch()
 
-    with _serve(handler) as url, _captured_furu_logs(caplog):
-        worker_loop(f"{url}/workers/cpu/test-worker")
+    with (
+        _serve(lost) as url,
+        _scripted_worker_server([_job(other)]) as new,
+        _captured_furu_logs(caplog),
+    ):
+        address.write_text(json.dumps({"url": url}))
+        worker_loop(f"{url}/workers/slurm:abc/7", address=address)
+
+        # It brings no result along: the new manager knows the job from disk.
+        assert new.paths == ["/workers/slurm:abc/7"]
+        assert new.results == [JobCompletedResult()]
 
     assert leaf.done
-    assert (
-        f"lost the manager; finishing {leaf.object_id}, then exiting" in caplog.messages
-    )
-    assert "manager closed the connection; exiting" in caplog.messages
+    assert [
+        record.message.partition(" · ")[0]
+        for record in caplog.records
+        if record.name == "furu.7" and record.levelno >= logging.INFO
+    ] == [
+        "serving exec e1",
+        f"running {leaf.object_id}",
+        f"lost the manager; finishing {leaf.object_id}",
+        f"completed {leaf.object_id}",
+        "serving the manager that started since",
+        "serving exec e1",
+        f"running {other.object_id}",
+        f"completed {other.object_id}",
+        # The new manager closed the connection, and none replaced it.
+        "manager closed the connection; exiting",
+    ]
+
+
+def test_worker_whose_manager_is_gone_when_it_starts_serves_the_new_one(
+    tmp_path: Path,
+) -> None:
+    address = tmp_path / "address.json"
+    with _scripted_worker_server([_job(RunLeaf(value=1))]) as new:
+        address.write_text(json.dumps({"url": new.server_url}))
+        worker_loop("ws://127.0.0.1:1/workers/slurm:abc/7", address=address)
+
+        assert new.results == [JobCompletedResult()]
+
+    # With no other manager named, it gives up as one without an address does.
+    with pytest.raises(OSError):
+        worker_loop(f"{new.server_url}/workers/slurm:abc/7", address=address)

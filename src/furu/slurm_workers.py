@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import queue
 import shlex
 import subprocess
 import sys
@@ -17,7 +18,7 @@ from typing import TYPE_CHECKING
 from furu import slurm
 from furu.logging import get_logger
 from furu.utils import format_duration
-from furu.worker._cli import MANAGER_URL_ENV_VAR
+from furu.worker._cli import MANAGER_ADDRESS_ENV_VAR, MANAGER_URL_ENV_VAR
 from furu.worker.messages import ErrorMessage, SlurmPool, WarningMessage
 
 if TYPE_CHECKING:
@@ -75,14 +76,17 @@ class SlurmWorkers:
 
     One thread keeps all of them, so a tick asks Slurm once whatever the
     number of pools. Each worker is named after its Slurm job, and its output
-    is ``<directory>/<job id>.log``.
+    is ``<manager_dir>/workers/<job id>.log``.
     """
 
-    def __init__(self, manager: Manager, directory: Path) -> None:
+    def __init__(self, manager: Manager, manager_dir: Path) -> None:
         self._manager = manager
-        self._directory = directory
-        directory.mkdir(parents=True, exist_ok=True)
+        self._address = manager_dir / "address.json"
+        self._directory = manager_dir / "workers"
+        self._directory.mkdir(parents=True, exist_ok=True)
         self._pools: dict[str, _Pool] = {}
+        # Workers that connected, to count on the next tick.
+        self._connected: queue.SimpleQueue[tuple[str, str]] = queue.SimpleQueue()
         self._stop_event = threading.Event()
         self._thread = threading.Thread(target=self._loop, name="furu-slurm-workers")
         self._thread.start()
@@ -114,8 +118,10 @@ class SlurmWorkers:
             + "".join(f"{command}\n" for command in definition.pre_worker_commands)
             # Do not leak the manager's environment into the job's snapshot.
             + "unset VIRTUAL_ENV\n"
-            # All the worker is told: its pool, and its job's id for a name.
+            # All the worker is told: its pool, its job's id for a name, and
+            # where to find the manager if it outlives this one.
             f'export {MANAGER_URL_ENV_VAR}={shlex.quote(url)}"{job_id}"\n'
+            f"export {MANAGER_ADDRESS_ENV_VAR}={shlex.quote(str(self._address))}\n"
             # Workers run the manager's own furu, wherever it came from.
             f"exec {shlex.quote(sys.executable)} -m furu.worker._cli\n",
         )
@@ -123,6 +129,11 @@ class SlurmWorkers:
     def log(self, worker: str) -> Path:
         """The output file of the worker named ``worker``."""
         return self._directory / f"{worker}.log"
+
+    def connected(self, key: str, worker: str) -> None:
+        """A worker of ``key`` connected: counted from now on, even if an
+        earlier manager started it."""
+        self._connected.put((key, worker))
 
     def job_completed(self, key: str) -> None:
         """A job completed on a worker of ``key``: the pool is not failing."""
@@ -147,6 +158,10 @@ class SlurmWorkers:
             self._stop_event.wait(timeout=_POLL_INTERVAL_S)
 
     def _tick(self) -> None:
+        while not self._connected.empty():
+            key, job_id = self._connected.get()
+            if job_id not in (job_ids := self._pools[key].job_ids):
+                job_ids.append(job_id)
         pools = list(self._pools.values())
         with self._retried(pools):
             states = _states([job_id for pool in pools for job_id in pool.job_ids])

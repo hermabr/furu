@@ -92,7 +92,7 @@ def _workers(
         "threading",
         SimpleNamespace(Thread=NoopThread, Event=threading.Event),
     )
-    workers = SlurmWorkers(cast(Any, manager), tmp_path / "workers")
+    workers = SlurmWorkers(cast(Any, manager), tmp_path)
     _add(workers, **overrides)
     return workers
 
@@ -340,6 +340,10 @@ def test_slurm_workers_are_submitted_from_stdin_and_run_the_managers_furu(
         f"export {_cli.MANAGER_URL_ENV_VAR}={_URL}/workers/{key}/"
         '"${SLURM_ARRAY_JOB_ID}_${SLURM_ARRAY_TASK_ID}"\n'
     ) in script
+    # Where it finds the manager that runs when it outlives this one.
+    assert (
+        f"export {_cli.MANAGER_ADDRESS_ENV_VAR}={tmp_path / 'address.json'}\n"
+    ) in script
     assert script.count("secret-token") == 1  # in the environment, not argv
 
 
@@ -371,7 +375,9 @@ def test_slurm_worker_is_named_after_its_job(
     )
     ((key, pool),) = workers._pools.items()
     (export_line,) = [
-        line for line in pool.script.splitlines() if line.startswith("export ")
+        line
+        for line in pool.script.splitlines()
+        if line.startswith(f"export {_cli.MANAGER_URL_ENV_VAR}=")
     ]
     result = subprocess.run(
         [
@@ -553,6 +559,25 @@ def test_slurm_workers_follow_demand_up_to_what_it_asks(
     workers._tick()
     assert _job_ids(workers) == ["100", "101", "102"]
     assert len(_sbatch_records(record_file)) == 3
+
+
+def test_slurm_workers_count_a_worker_an_earlier_manager_started(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    record_file, active_file = _install_fake_slurm(tmp_path, monkeypatch)
+    workers = _workers(tmp_path, monkeypatch, _StubManager(2), use_job_arrays=False)
+    (key,) = workers._pools
+    active_file.write_text("42\n")
+    workers.connected(key, "42")
+    workers._tick()
+
+    assert _job_ids(workers) == ["42", "100"]
+    # Each worker counts once, however often it connects.
+    workers.connected(key, "100")
+    workers.connected(key, "42")
+    workers._tick()
+    assert _job_ids(workers) == ["42", "100"]
+    assert len(_sbatch_records(record_file)) == 1
 
 
 def test_slurm_workers_replace_workers_that_exit_without_failing(
