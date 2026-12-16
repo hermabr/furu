@@ -721,8 +721,9 @@ class Manager:
         """
         # Workers of an earlier manager can come on top of those this one started.
         busy = sum(lease.pool == pool for lease in self.leases.values())
-        if all(
-            isinstance(a, SlurmPool) and busy >= a.max_workers for a in self.asked(pool)
+        asked = self.asked(pool)
+        if asked and all(
+            isinstance(a, SlurmPool) and busy >= a.max_workers for a in asked
         ):
             return None
         throttled = self._throttled()

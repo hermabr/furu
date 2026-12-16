@@ -134,11 +134,10 @@ def worker_loop(url: str) -> bool:
                                 connected = False
                     case _:
                         assert_never(event)
-        # A manager that stops says it is going away; one that dies says nothing.
-        lost = connection.close_code in (
-            CloseCode.GOING_AWAY,
-            CloseCode.ABNORMAL_CLOSURE,
-        )
+        # Only a manager with no more work for this worker closes normally; a
+        # shutdown says GOING_AWAY, a crash says ABNORMAL_CLOSURE, and a
+        # keepalive ping timeout (e.g. node reboot) says INTERNAL_ERROR.
+        lost = connection.close_code != CloseCode.NORMAL_CLOSURE
         note("lost the manager" if lost else "manager closed the connection; exiting")
         return lost
     finally:
