@@ -1,6 +1,7 @@
 import json
 import logging
 import math
+import socket
 import threading
 import time
 from collections.abc import Callable, Generator, Sequence
@@ -13,7 +14,8 @@ from uuid import uuid4
 
 import pytest
 from pydantic import TypeAdapter, ValidationError
-from websockets.exceptions import ConnectionClosed, InvalidStatus
+from websockets.exceptions import ConnectionClosed, ConnectionClosedOK, InvalidStatus
+from websockets.frames import CloseCode
 from websockets.protocol import State
 from websockets.sync.client import ClientConnection, connect
 from websockets.sync.server import ServerConnection, serve
@@ -31,6 +33,7 @@ from furu.execution.manager import Manager, _Lease, _Script
 from furu.execution.run import Run
 from furu.execution.run_on_workers import run_on_workers
 from furu.logging import _display_path, _group_label
+from furu.slurm_workers import SlurmWorkers
 from furu.snapshot import CodeLocation
 from furu.storage import attempt_lock, events
 from furu.storage._layout import (
@@ -42,7 +45,7 @@ from furu.worker.backends.local import LocalThreadWorkerBackend
 from furu.worker.backends.slurm.backend import SlurmWorkerBackend
 from furu.worker.backends.slurm.resources import SlurmResources
 from furu.worker.execute import ChildSlot
-from furu.worker.loop import worker_loop
+from furu.worker.loop import run_slurm_worker, worker_loop
 from furu.worker.messages import (
     Batch,
     CancelMessage,
@@ -1515,12 +1518,12 @@ def test_worker_disconnect_fails_its_job_for_the_script() -> None:
 
 
 def test_a_lost_slurm_worker_is_warned_about_with_its_output_file(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     leaf = RunLeaf(value=1)
-    # A pool that starts no worker of its own: Slurm is never asked.
+    monkeypatch.setattr(SlurmWorkers, "_tick", lambda _: None)  # starts no workers
     pool = SlurmWorkerBackend(
-        max_workers=0, resources=SlurmResources(cpus_per_worker=1)
+        max_workers=1, resources=SlurmResources(cpus_per_worker=1)
     ).pool()
 
     with (
@@ -1543,6 +1546,41 @@ def test_a_lost_slurm_worker_is_warned_about_with_its_output_file(
     assert lost.__dict__["path"] == tmp_path / "workers" / "100_3.log"
 
 
+def test_worker_back_before_its_scripts_waits_for_one_to_ask_for_its_pool() -> None:
+    with Manager.serve(
+        listen_host="127.0.0.1", connect_host="127.0.0.1", manager_dir=None
+    ) as manager:
+        worker = _connect_worker(manager.url, worker="100_0")
+        deadline = time.monotonic() + 5
+        while "100_0" not in manager.connected("cpu"):
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+        with pytest.raises(TimeoutError):
+            worker.recv(timeout=0.2)
+        with _submit_over(manager, RunLeaf(value=1)):
+            Job.model_validate_json(worker.recv(timeout=5))
+
+
+def test_a_pool_runs_no_more_jobs_than_its_scripts_ask_for(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(SlurmWorkers, "_tick", lambda _: None)  # starts no workers
+    pool = SlurmWorkerBackend(
+        max_workers=1, resources=SlurmResources(cpus_per_worker=1)
+    ).pool()
+    with (
+        Manager.serve(
+            listen_host="127.0.0.1", connect_host="127.0.0.1", manager_dir=tmp_path
+        ) as manager,
+        _submit_over(manager, RunLeaf(value=1), RunLeaf(value=2), pool=pool),
+    ):
+        busy = _connect_worker(manager.url, worker="200")
+        Job.model_validate_json(busy.recv(timeout=5))
+        # A worker of an earlier manager, on top of the one this one started.
+        with pytest.raises(ConnectionClosedOK):
+            _connect_worker(manager.url, worker="100").recv(timeout=5)
+
+
 def test_worker_dropped_by_manager_shutdown_does_not_fail_its_job() -> None:
     # Shutdown closes connections in any order; a worker carries on alone.
     with (
@@ -1560,12 +1598,18 @@ def test_worker_dropped_by_manager_shutdown_does_not_fail_its_job() -> None:
             script.recv(timeout=0.5)
 
 
-def test_manager_shutdown_closes_busy_and_idle_workers_promptly() -> None:
+def test_manager_shutdown_closes_busy_and_idle_workers_promptly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(SlurmWorkers, "_tick", lambda _: None)  # starts no workers
+    pool = SlurmWorkerBackend(
+        max_workers=2, resources=SlurmResources(cpus_per_worker=1)
+    ).pool()
     started = time.monotonic()
     with Manager.serve(
-        listen_host="127.0.0.1", connect_host="127.0.0.1", manager_dir=None
+        listen_host="127.0.0.1", connect_host="127.0.0.1", manager_dir=tmp_path
     ) as manager:
-        script = _submit_over(manager, RunLeaf(value=1))
+        script = _submit_over(manager, RunLeaf(value=1), pool=pool)
         busy = _connect_worker(manager.url, worker="busy")
         Job.model_validate_json(busy.recv(timeout=5))
         # No job left, so this handler waits for one without touching the socket.
@@ -1575,6 +1619,8 @@ def test_manager_shutdown_closes_busy_and_idle_workers_promptly() -> None:
     for connection in (script, busy, idle):
         with pytest.raises(ConnectionClosed):
             connection.recv(timeout=5)
+        # Not that there is no more work: workers look for the next manager.
+        assert connection.close_code == CloseCode.GOING_AWAY
 
 
 def test_manager_shutdown_forwards_the_cancel_of_a_script_that_just_left(
@@ -1917,7 +1963,98 @@ def test_worker_finishes_its_job_after_losing_the_manager_then_exits(
         worker_loop(f"{url}/workers/cpu/test-worker")
 
     assert leaf.done
-    assert (
-        f"lost the manager; finishing {leaf.object_id}, then exiting" in caplog.messages
-    )
+    assert f"lost the manager; finishing {leaf.object_id}" in caplog.messages
     assert "manager closed the connection; exiting" in caplog.messages
+
+
+@pytest.mark.parametrize("published", [None, "", '{"url": "ws://127.0.0.1:1"}'])
+def test_slurm_worker_fails_at_startup_when_no_manager_answers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, published: str | None
+) -> None:
+    monkeypatch.setattr(loop_module, "_FIND_MANAGER_S", 0.05)
+    monkeypatch.setattr(loop_module, "_RETRY_INTERVAL_S", 0.01)
+    address = tmp_path / "address.json"
+    if published is not None:
+        address.write_text(published)
+
+    with pytest.raises(TimeoutError, match="no furu manager answered at .*address"):
+        run_slurm_worker(address, "slurm:abc/100_0")
+
+
+@pytest.mark.parametrize("dies", [False, True])
+def test_slurm_worker_that_loses_its_manager_finishes_its_job_and_finds_the_next(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, dies: bool
+) -> None:
+    monkeypatch.setattr(loop_module, "_RETRY_INTERVAL_S", 0.01)
+    address = tmp_path / "address.json"
+    gate = tmp_path / "go"
+    leaf = GatedRunLeaf(value=1, release_file=str(gate))
+
+    def first(connection: ServerConnection) -> None:
+        connection.send(_job(leaf).model_dump_json())
+        if dies:  # no goodbye, as when its node goes down
+            connection.socket.shutdown(socket.SHUT_RDWR)
+            address.write_text("")  # the next manager is about to publish its own
+        else:
+            # Leave the old URL in place briefly: after GOING_AWAY the worker
+            # must not reconnect to the stopping manager.
+            connection.close(CloseCode.GOING_AWAY)
+        gate.touch()
+
+    with _scripted_worker_server([_job(RunLeaf(value=2))]) as second:
+        with _serve(first) as url:
+            address.write_text(json.dumps({"url": url}))
+            worker = threading.Thread(
+                target=run_slurm_worker, args=(address, "slurm:abc/100_0")
+            )
+            worker.start()
+            deadline = time.monotonic() + 20
+            while not leaf.done:
+                assert time.monotonic() < deadline
+                time.sleep(0.02)
+        address.write_text(json.dumps({"url": second.server_url}))
+        # The second manager has one job for it, then no more: it exits.
+        worker.join(timeout=20)
+        assert not worker.is_alive()
+
+    assert second.results == [JobCompletedResult()]
+    assert second.paths == ["/workers/slurm:abc/100_0"]
+
+
+def test_slurm_worker_exits_cleanly_after_going_away_when_no_new_manager_appears(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr(loop_module, "_FIND_MANAGER_S", 0.05)
+    monkeypatch.setattr(loop_module, "_RETRY_INTERVAL_S", 0.01)
+    address = tmp_path / "address.json"
+    connections = 0
+
+    def handler(connection: ServerConnection) -> None:
+        nonlocal connections
+        connections += 1
+        connection.close(CloseCode.GOING_AWAY)
+
+    with _serve(handler) as url, _captured_furu_logs(caplog):
+        address.write_text(json.dumps({"url": url}))
+        run_slurm_worker(address, "slurm:abc/100_0")
+
+    # Never reconnected to the stopping manager, and exited cleanly.
+    assert connections == 1
+    assert any("no new manager after" in msg for msg in caplog.messages)
+
+
+def test_slurm_worker_does_not_reconnect_after_normal_closure(
+    tmp_path: Path,
+) -> None:
+    address = tmp_path / "address.json"
+    connections = 0
+
+    def handler(connection: ServerConnection) -> None:
+        nonlocal connections
+        connections += 1
+
+    with _serve(handler) as url:
+        address.write_text(json.dumps({"url": url}))
+        run_slurm_worker(address, "slurm:abc/100_0")
+
+    assert connections == 1

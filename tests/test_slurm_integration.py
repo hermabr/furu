@@ -17,6 +17,7 @@ import furu.slurm_workers as workers_module
 from furu.execution.manager import Manager
 from furu.worker.backends.slurm.backend import SlurmWorkerBackend
 from furu.worker.backends.slurm.resources import SlurmResources
+from furu.worker.loop import _FIND_MANAGER_S
 
 A_WORKER_COUNT = 2
 B_WORKER_COUNT = 3
@@ -370,8 +371,8 @@ def _assert_worker_jobs_are_no_longer_active(
     query_job_ids = (
         {job_id.partition("_")[0] for job_id in job_ids} if use_job_arrays else job_ids
     )
-    # Workers exit once the manager closes their connection.
-    deadline = time.monotonic() + 30
+    # Workers exit once they have looked for the next manager in vain.
+    deadline = time.monotonic() + _FIND_MANAGER_S + 30
     while True:
         result = subprocess.run(
             [

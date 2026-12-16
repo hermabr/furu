@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import subprocess
 import threading
 import time
@@ -31,6 +32,7 @@ from secrets import token_urlsafe
 from typing import assert_never
 
 from websockets.exceptions import ConnectionClosed
+from websockets.frames import CloseCode
 from websockets.protocol import State
 from websockets.sync.server import ServerConnection, basic_auth, serve
 
@@ -75,6 +77,9 @@ logger = get_logger("manager")
 
 # How often an idle worker's handler checks that the worker is still there.
 _IDLE_CHECK_INTERVAL_S = 5.0
+# How long a worker waits for a script to ask for its pool: after a restart,
+# workers can be back before the scripts are.
+_POOL_WAIT_S = 60.0
 # How often the working folder of a stopped batch is looked at again.
 _HELD_CHECK_INTERVAL_S = 30.0
 
@@ -172,6 +177,8 @@ class Manager:
     # them does not run, until a script asks for them again.
     gave_up: set[str] = field(default_factory=set)
     leases: dict[ServerConnection, _Lease] = field(default_factory=dict)
+    # Every connected worker: its pool and name.
+    workers: dict[ServerConnection, tuple[str, str]] = field(default_factory=dict)
     # The workers that wait for a job, longest first: their pool and since when.
     # And what the script that last asked for each pool asked of its workers:
     # a pool is started when it is first asked for.
@@ -202,6 +209,8 @@ class Manager:
         thread = threading.Thread(target=server.serve_forever, name="furu-manager")
         thread.start()
         try:
+            if manager_dir is not None:
+                _publish(manager.url, manager_dir)
             yield manager
         finally:
             with manager.lock:
@@ -238,6 +247,10 @@ class Manager:
         finally:
             with self.lock:
                 self.idle.pop(connection, None)
+                self.workers.pop(connection, None)
+                stopping = self.stopping
+        if stopping:  # tells a worker to look for the next manager
+            connection.close(CloseCode.GOING_AWAY)
 
     def _flush(self) -> None:
         with self.lock:
@@ -423,7 +436,7 @@ class Manager:
                 if self.manager_dir is None:
                     raise RuntimeError("slurm pools need a shared furu manager")
                 if self.slurm is None:
-                    self.slurm = SlurmWorkers(self, self.manager_dir / "workers")
+                    self.slurm = SlurmWorkers(self, self.manager_dir)
                 self.slurm.add(key, definition)
             case LocalPool():
                 # Threads that stay until the manager closes.
@@ -558,10 +571,20 @@ class Manager:
     def _serve_worker(
         self, connection: ServerConnection, *, pool: str, worker: str
     ) -> None:
+        deadline = time.monotonic() + _POOL_WAIT_S
         with self.lock:
+            self.workers[connection] = (pool, worker)
+            while (
+                not self.stopping
+                and connection.state is State.OPEN
+                and pool not in self.last_asked
+                and (left := deadline - time.monotonic()) > 0
+            ):
+                self.lock.wait(timeout=min(_IDLE_CHECK_INTERVAL_S, left))
             definition = self.last_asked.get(pool)
         if definition is None:
-            logger.warning("worker %s belongs to no pool here; closing", worker)
+            if not self.stopping and connection.state is State.OPEN:
+                logger.warning("worker %s belongs to no pool here; closing", worker)
             return
         # A Slurm worker is named after its job, and so is its output file.
         log = (
@@ -636,7 +659,7 @@ class Manager:
                 if self.stopping or connection.state is not State.OPEN:
                     return None
                 self.idle.setdefault(connection, (pool, time.monotonic()))
-                lease = self._hand_out(connection, pool)
+                lease = None if self._full(pool) else self._hand_out(connection, pool)
                 if lease is not None:
                     del self.idle[connection]
                 elif (left := self._idle_left(connection, pool)) <= 0:
@@ -738,6 +761,16 @@ class Manager:
             time.monotonic(),
         )
         return lease
+
+    def _full(self, pool: str) -> bool:
+        """Whether as many workers of a Slurm pool are busy as its scripts ask for.
+
+        Workers of an earlier manager can join on top of those this one started.
+        """
+        if not isinstance(self.last_asked.get(pool), SlurmPool):
+            return False
+        busy = sum(lease.pool == pool for lease in self.leases.values())
+        return busy >= max((a.max_workers for a in self.asked(pool)), default=0)
 
     def _idle_left(self, connection: ServerConnection, pool: str) -> float:
         """How many seconds an idle worker of ``pool`` still waits for a job.
@@ -881,6 +914,11 @@ class Manager:
                     self.outbox.append((script, WarningMessage(reason=reason)))
         return specs
 
+    def connected(self, pool: str) -> set[str]:
+        """The names of the workers currently connected for ``pool``."""
+        with self.lock:
+            return {worker for its, worker in self.workers.values() if its == pool}
+
     def asked(self, pool: str) -> list[Pool]:
         """What each connected script asks of ``pool``'s workers, newest last."""
         with self.lock:
@@ -912,6 +950,20 @@ class Manager:
                         running[throttle.key] += jobs
                     startable += jobs
             return min(busy + startable, max_workers)
+
+
+def _publish(url: str, manager_dir: Path) -> None:
+    """Say where the manager is, for scripts and Slurm workers to find it.
+
+    In place, not by rename: on NFS a file replaced by rename stays invisible
+    to nodes that had it open.
+    """
+    manager_dir.mkdir(parents=True, exist_ok=True)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+    fd = os.open(manager_dir / "address.json", flags, 0o600)
+    os.fchmod(fd, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as file:
+        json.dump({"url": url}, file)
 
 
 def _peer(connection: ServerConnection) -> str:
