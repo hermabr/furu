@@ -1,12 +1,33 @@
-"""A Slurm worker: ``python -m furu.worker._cli``, with nothing on its command line."""
+"""A Slurm worker: ``python -m furu.worker._cli <address.json> <pool>/<worker>``."""
 
-import os
+import json
+import sys
+import time
+from pathlib import Path
+
+from websockets.exceptions import InvalidHandshake
 
 from furu.worker.loop import worker_loop
 
-# The URL says which worker this is and carries the manager's token, so it
-# travels in the environment (readable only by this user).
-MANAGER_URL_ENV_VAR = "_FURU_MANAGER_URL"
+# How long a worker without a manager looks for one, and how often.
+_FIND_MANAGER_S = 60.0
+_RETRY_INTERVAL_S = 3.0
+
+
+def main(address: Path, name: str) -> None:
+    """Work for the manager that ``address`` names, and for the next if it goes away."""
+    deadline = time.monotonic() + _FIND_MANAGER_S
+    while True:
+        try:
+            url = json.loads(address.read_text(encoding="utf-8"))["url"]
+            if not worker_loop(f"{url}/workers/{name}"):
+                return
+            deadline = time.monotonic() + _FIND_MANAGER_S
+        except (OSError, json.JSONDecodeError, InvalidHandshake):  # not up yet
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(_RETRY_INTERVAL_S)
+
 
 if __name__ == "__main__":
-    worker_loop(os.environ[MANAGER_URL_ENV_VAR])
+    main(Path(sys.argv[1]), sys.argv[2])
