@@ -1361,7 +1361,7 @@ def test_slurm_is_asked_about_a_jobs_working_folder_without_the_managers_lock(
         other = threading.Thread(target=lock_is_free)
         other.start()
         other.join()
-        return {"squeue": "", "sacct": "123|COMPLETED|None\n"}[argv[0]]
+        return {"squeue": "", "sacct": "123|0|COMPLETED|None\n"}[argv[0]]
 
     monkeypatch.setattr(slurm, "cluster", lambda: "sc")
     monkeypatch.setattr(slurm, "run", answer)
