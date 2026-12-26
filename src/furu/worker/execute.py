@@ -25,6 +25,9 @@ _RETIRE_TIMEOUT_SECONDS = 5.0
 @dataclass(slots=True)
 class _Child:
     process: subprocess.Popen[str]
+    # What ends it and all it started. srun, asked to stop, has Slurm kill the
+    # whole step and only then exits; killed itself, it would leave the step.
+    stop: signal.Signals
     environment: dict[str, str]
     code: CodeLocation
     config: _Config
@@ -103,6 +106,7 @@ class ChildSlot:
         result = self._request(child, job)
         if (
             settings.reuse == "never"
+            or job.step  # an idle child would keep its share from other jobs
             or child.process.poll() is not None
             or (isinstance(result, JobFailedResult) and result.stale_code)
         ):
@@ -111,7 +115,7 @@ class ChildSlot:
 
     def kill(self) -> None:
         if (child := self._child) is not None:
-            _kill(child.process)
+            _kill(child)
 
     def close(self) -> None:
         child, self._child = self._child, None
@@ -125,7 +129,7 @@ class ChildSlot:
         try:
             child.process.wait(timeout=_RETIRE_TIMEOUT_SECONDS)
         except subprocess.TimeoutExpired:
-            _kill(child.process)
+            _kill(child)
             child.process.wait()
         self._logger.debug("retired child %d", child.process.pid)
 
@@ -134,7 +138,7 @@ class ChildSlot:
         # and anything written outside one lands in this worker's own output.
         # Its own process group lets a kill reach what the job started.
         process = subprocess.Popen(
-            [str(job.code.python), "-m", "furu.worker._child"],
+            [*job.step, str(job.code.python), "-m", "furu.worker._child"],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             cwd=job.code.cwd,
@@ -148,6 +152,7 @@ class ChildSlot:
         self._logger.debug("spawned child %d", process.pid)
         return _Child(
             process=process,
+            stop=signal.SIGTERM if job.step else signal.SIGKILL,
             environment=environment,
             code=job.code,
             config=job.config,
@@ -172,7 +177,7 @@ class ChildSlot:
         # No answer: the child died or was killed. Nothing of it may be left
         # writing to the folder when the folder is given up, and only this
         # process knows that the child is dead.
-        _kill(child.process)
+        _kill(child)
         returncode = child.process.wait()
         attempt_lock.release_child(job.folder, token)
         if returncode < 0:
@@ -191,15 +196,16 @@ class ChildSlot:
         return JobFailedResult(error=f"{_tail(job.folder)}subprocess died: {reason}")
 
 
-def _kill(process: subprocess.Popen[str]) -> None:
-    """SIGKILL the child's process group, e.g. its DataLoader workers.
+def _kill(child: _Child) -> None:
+    """Kill the child's process group, e.g. its DataLoader workers.
 
     Helpers that outlive the child would keep its GPU memory and its end of the
     protocol pipe, so the worker would hang waiting for the child's reply.
-    Processes in their own session escape, e.g. the ranks torchrun starts.
+    Processes in their own session escape, e.g. the ranks torchrun starts,
+    unless the child is a Slurm step.
     """
     with suppress(ProcessLookupError):
-        os.killpg(process.pid, signal.SIGKILL)
+        os.killpg(child.process.pid, child.stop)
 
 
 def _tail(folder: Path) -> str:

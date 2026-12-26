@@ -118,7 +118,8 @@ class SlurmWorkers:
             # they are told: where to find the manager, this one or a later
             # one, their pool, and their job's id for a name.
             f"exec {shlex.quote(sys.executable)} -m furu.worker._cli "
-            f'{shlex.quote(str(address))} {shlex.quote(key)}/"{job_id}"\n',
+            f'{shlex.quote(str(address))} {shlex.quote(key)}/"{job_id}" '
+            f"{definition.slots}\n",
         )
 
     def log(self, worker: str) -> Path:

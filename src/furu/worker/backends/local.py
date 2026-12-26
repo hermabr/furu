@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 
 from furu.resources import Worker
 from furu.utils import _hash_dict_deterministically
+from furu.worker.backends.protocol import Share
 from furu.worker.messages import LocalPool
 
 if TYPE_CHECKING:
@@ -20,6 +21,9 @@ class LocalThreadWorkerBackend:
     max_workers: int = 1
     worker: Worker = field(default_factory=Worker.here)
     accepts: Callable[[Spec], bool] | None = None
+
+    def shares(self) -> list[Share]:
+        return [Share(self.worker)]
 
     @property
     def pool_key(self) -> str:

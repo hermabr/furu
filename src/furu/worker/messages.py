@@ -65,6 +65,8 @@ class Job(Launch):
     # the spec class.
     class_dir: Path
     process: ProcessSettings
+    # What starts its child in a Slurm step, if it shares its allocation.
+    step: tuple[str, ...] = ()
 
     @property
     def label(self) -> str:
@@ -132,6 +134,7 @@ class SlurmPool(_Message):
     pre_worker_commands: list[str]
     use_job_arrays: bool
     idle_timeout_seconds: float
+    slots: int
 
 
 class LocalPool(_Message):
@@ -139,6 +142,7 @@ class LocalPool(_Message):
 
     kind: Literal["local"] = "local"
     max_workers: int
+    slots: Literal[1] = 1
 
 
 type Pool = Annotated[SlurmPool | LocalPool, Field(discriminator="kind")]
@@ -148,6 +152,10 @@ class Batch(_Message):
     # Specs of one plan with the same name may share a create() call.
     batch: str
     cap: int
+    # How many of its worker's slots the call takes, and the command that
+    # starts it on that share.
+    slots: int = 1
+    step: tuple[str, ...] = ()
 
 
 class JobThrottle(_Message):
