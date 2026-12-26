@@ -850,12 +850,15 @@ class Manager:
         for lease in self.leases.values():
             if lease.throttle is not None:
                 running[lease.throttle.name] += len(lease.specs)
+        heaps = self.leads.get(pool, {})
+        if soon:
+            # All may be needed, not only the first. Sorted, each is still a heap.
+            for throttle, heap in list(heaps.items()):
+                heap[:] = sorted(entry for entry in heap if entry[-1])
+                if not heap:
+                    del heaps[throttle]
 
         def queues(throttle: Throttle | None, heap: list[_Entry]) -> Iterator[_Entry]:
-            if (
-                soon
-            ):  # all may be needed, not only the first: sorted, it is still a heap
-                heap[:] = sorted(entry for entry in heap if entry[-1])
             while heap and not heap[0][-1]:
                 heappop(heap)
             for entry in heap:
@@ -869,7 +872,7 @@ class Manager:
             for ticket, batch in enumerate(self._startable(pool), self.tickets + 1)
             if soon or batch.why is None
         )
-        unstarted = (queues(t, h) for t, h in self.leads.get(pool, {}).items())
+        unstarted = (queues(t, h) for t, h in heaps.items())
         for _, _, specs in merge(*unstarted, stopped):
             first, count = next(iter(specs)), len(specs)
             least = count if first in self.stopped_in else 1
