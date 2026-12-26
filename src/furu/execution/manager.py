@@ -11,6 +11,9 @@ batches that fit whole, then as much of the oldest stopped batch as there is
 room for. A stopped batch is one that was handed out and did not finish. Its
 working folder is named for its specs in order, so it is continued only when
 it goes out alone.
+
+The highest priority goes first, stopped or not. Asking again for a spec with
+a higher one lifts it, and all it waits for, and changes nothing else about it.
 """
 
 from __future__ import annotations
@@ -23,9 +26,10 @@ import threading
 import time
 import traceback
 from collections import Counter, OrderedDict
-from collections.abc import Generator, Iterator
+from collections.abc import Generator, Iterable, Iterator
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
+from heapq import merge
 from itertools import chain, islice
 from pathlib import Path
 from secrets import token_urlsafe
@@ -171,12 +175,12 @@ class Manager:
     placed: dict[str, _Placed] = field(default_factory=dict)
     asked_by: dict[str, list[_Script]] = field(default_factory=dict)
     # The specs nobody has started that wait for nothing, in the order they
-    # became ready: by pool, then batch name, then plan. Ordered dicts,
-    # because a dict that is emptied from the front takes ever longer to
+    # became ready: by pool, then priority, then batch name, then plan. Ordered
+    # dicts, because a dict that is emptied from the front takes ever longer to
     # give its first key.
-    unstarted: dict[str, OrderedDict[str, dict[_Plan, OrderedDict[str, None]]]] = field(
-        default_factory=dict
-    )
+    unstarted: dict[
+        str, dict[int, OrderedDict[str, dict[_Plan, OrderedDict[str, None]]]]
+    ] = field(default_factory=dict)
     # The stopped batches, oldest first, and the one each of their specs is in.
     stopped: list[_Stopped] = field(default_factory=list)
     stopped_in: dict[str, _Stopped] = field(default_factory=dict)
@@ -359,7 +363,8 @@ class Manager:
                     if spec not in self.dag.nodes:
                         holds[spec] = plan.holds(listed.lines[spec])
                         new.setdefault(group.class_dir, []).append(spec)
-        self.dag.add(holds, values)
+        self.dag.add(holds, values, launch.priority)
+        self._lift(holds, launch.priority)
         for class_dir, specs in new.items():
             self._find_stopped(class_dir, specs)
         self._queue_ready()
@@ -412,7 +417,8 @@ class Manager:
     def _queue(self, spec: str) -> None:
         placed = self.placed[spec]
         for pool, batch in placed.pools.items():
-            batches = self.unstarted.setdefault(pool, OrderedDict())
+            levels = self.unstarted.setdefault(pool, {})
+            batches = levels.setdefault(self.dag.nodes[spec].priority, OrderedDict())
             plans = batches.setdefault(batch.batch, {})
             plans.setdefault(placed.plan, OrderedDict())[spec] = None
 
@@ -426,21 +432,28 @@ class Manager:
                 self._queue(spec)
         self.dag.ready.clear()
 
+    def _lift(self, specs: Iterable[str], priority: int) -> None:
+        """Give ``specs``, and all they wait for, at least ``priority``."""
+        for spec in self.dag.lift(specs, priority):
+            if spec in self.placed and self._unqueue(spec):
+                self._queue(spec)
+
     def _unqueue(self, spec: str) -> bool:
-        """Take ``spec`` out of the unstarted ones; return whether it was one."""
+        """Take ``spec`` out of the queue; return whether it was there."""
         placed = self.placed[spec]
+        queued = False
         for pool, batch in placed.pools.items():
-            batches = self.unstarted.get(pool, {})
-            plans = batches.get(batch.batch, {})
-            queue = plans.get(placed.plan, {})
-            if spec not in queue:  # nor in any other pool's
-                return False
-            del queue[spec]
-            if not queue:
-                plans.pop(placed.plan, None)
-            if not plans:
-                batches.pop(batch.batch, None)
-        return True
+            for batches in self.unstarted.get(pool, {}).values():
+                plans = batches.get(batch.batch, {})
+                queue = plans.get(placed.plan, {})
+                if spec in queue:
+                    queued = True
+                    del queue[spec]
+                    if not queue:
+                        del plans[placed.plan]
+                    if not plans:
+                        del batches[batch.batch]
+        return queued
 
     def _unstop(self, spec: str) -> None:
         if (stopped := self.stopped_in.pop(spec, None)) is not None:
@@ -522,6 +535,7 @@ class Manager:
             try:
                 for spec in theirs:
                     self.dag.block(spec, message.after)
+                    self._lift(message.after, self.dag.nodes[spec].priority)
             except RuntimeError as exc:  # a dependency cycle
                 self.outbox.append((script, ErrorMessage(reason=str(exc))))
             for spec in theirs:
@@ -746,8 +760,8 @@ class Manager:
     def _hand_out(self, connection: ServerConnection, pool: str) -> _Lease | None:
         """Give a worker of ``pool`` its next job, if there is one for it.
 
-        Unstarted specs go first, in the order they became ready. A stopped
-        batch leads a job only when no unstarted spec can.
+        The highest priority goes first. Of equals, unstarted specs do, in the
+        order they became ready, and then stopped batches.
         """
         # Workers of an earlier manager can come on top of those this one started.
         busy = sum(lease.pool == pool for lease in self.leases.values())
@@ -757,9 +771,10 @@ class Manager:
         ):
             return None
         for lead, cap, _ in self._starts(pool):
+            throttle = self.placed[lead].throttle
             specs = self._fill(pool, lead, cap)
             lease = self.leases[connection] = _Lease(
-                specs, self._job(specs), pool, lead.throttle, time.monotonic()
+                specs, self._job(specs), pool, throttle, time.monotonic()
             )
             return lease
         return None
@@ -807,8 +822,8 @@ class Manager:
 
     def _starts(
         self, pool: str, *, soon: bool = False
-    ) -> Iterator[tuple[_Placed, int, int]]:
-        """What ``pool`` can start, in order: how it runs, a job's cap, how many specs.
+    ) -> Iterator[tuple[str, int, int]]:
+        """What ``pool`` can start, in order: a first spec, the job's cap, how many specs.
 
         A stopped batch waits until its throttle has room for all of it, as one
         that is cut starts over, unless its throttle never has that much. With
@@ -822,19 +837,21 @@ class Manager:
         for lease in self.leases.values():
             if lease.throttle is not None:
                 running[lease.throttle.name] += len(lease.specs)
-        waiting = chain(
-            (
-                (next(iter(queue)), len(queue), 1)
-                for plans in self.unstarted.get(pool, {}).values()
-                for queue in plans.values()
-            ),
-            (
-                (stopped.specs[0], len(stopped.specs), len(stopped.specs))
-                for stopped in self._startable(pool)
-                if soon or stopped.why is None
-            ),
+        levels = sorted(self.unstarted.get(pool, {}).items(), reverse=True)
+        unstarted = (
+            (priority, next(iter(queue)), len(queue), 1)
+            for priority, batches in levels
+            for plans in batches.values()
+            for queue in plans.values()
         )
-        for first, count, least in waiting:
+        stopped = (
+            (self._priority(batch), batch.specs[0], len(batch.specs), len(batch.specs))
+            for batch in self._startable(pool)
+            if soon or batch.why is None
+        )
+        # Of equals, the unstarted go first.
+        waiting = merge(unstarted, stopped, key=lambda item: -item[0])
+        for _, first, count, least in waiting:
             placed = self.placed[first]
             cap = placed.pools[pool].cap
             if (throttle := placed.throttle) is not None:
@@ -843,33 +860,45 @@ class Manager:
                     continue
                 cap, count = min(cap, room), min(count, room)
                 running[throttle.name] += count
-            yield placed, cap, count
+            yield first, cap, count
 
-    def _startable(self, pool: str) -> Iterator[_Stopped]:
-        """The stopped batches that only wait for a worker of ``pool``, oldest first.
+    def _priority(self, stopped: _Stopped) -> int:
+        """That of its most urgent spec."""
+        return max(self.dag.nodes[spec].priority for spec in stopped.specs)
 
-        One whose ``why`` is not None can not go out yet: its working folder was
-        not looked at, or was not free to take.
+    def _startable(self, pool: str) -> list[_Stopped]:
+        """The stopped batches that only wait for a worker of ``pool``.
+
+        The highest priority first, then the oldest. One whose ``why`` is not
+        None can not go out yet: its working folder was not looked at, or was
+        not free to take.
         """
-        for stopped in self.stopped:
-            if (
-                not stopped.held
-                and pool in self.placed[stopped.specs[0]].pools
-                and not any(map(self.dag.waits, stopped.specs))
-            ):
-                yield stopped
+        startable = [
+            stopped
+            for stopped in self.stopped
+            if not stopped.held
+            and pool in self.placed[stopped.specs[0]].pools
+            and not any(map(self.dag.waits, stopped.specs))
+        ]
+        return sorted(startable, key=self._priority, reverse=True)
 
-    def _fill(self, pool: str, placed: _Placed, cap: int) -> list[str]:
-        """Take up to ``cap`` specs that run as ``placed`` does, for a worker of ``pool``.
+    def _fill(self, pool: str, lead: str, cap: int) -> list[str]:
+        """Take up to ``cap`` specs that run as ``lead`` does, for a worker of ``pool``.
 
-        Unstarted ones go first, then stopped batches. Those that fit whole go in first, then as much of the oldest as there
+        Unstarted ones go in first, unless ``lead`` is in a stopped batch. Then
+        the stopped batches that fit whole, then as much of the oldest as there
         is room for. The rest of a batch that was cut are unstarted specs
         again. A stopped batch that is not the whole job starts over in a new
         working folder, and its script is told where the old one is.
         """
+        placed = self.placed[lead]
         listed, batch = placed.plan, placed.pools[pool]
-        queues = self.unstarted.get(pool, {}).get(batch.batch, {})
-        specs = list(islice(queues.get(listed, ()), cap))
+        specs: list[str] = []
+        if lead not in self.stopped_in:
+            # Lower priorities of its batch fill what room is left.
+            levels = sorted(self.unstarted.get(pool, {}).items(), reverse=True)
+            queues = (b.get(batch.batch, {}).get(listed, ()) for _, b in levels)
+            specs = list(islice(chain.from_iterable(queues), cap))
 
         def joins(spec: str) -> bool:
             other = self.placed[spec]
@@ -896,7 +925,10 @@ class Manager:
                     len(specs) < cap and stopped not in used
                 ):
                     room = cap - len(specs)
-                    specs += [spec for spec in stopped.specs if joins(spec)][:room]
+                    specs += sorted(
+                        filter(joins, stopped.specs),
+                        key=lambda spec: -self.dag.nodes[spec].priority,
+                    )[:room]
                     used.append(stopped)
         taken = set(specs)
         for stopped in used:
@@ -921,7 +953,8 @@ class Manager:
                 logger.warning("%s", reason)
                 self.outbox.append((script, WarningMessage(reason=reason)))
         if len(specs) < cap:
-            for other in self.unstarted.get(pool, {}).get(batch.batch, {}):
+            levels = self.unstarted.get(pool, {}).values()
+            for other in chain.from_iterable(b.get(batch.batch, {}) for b in levels):
                 plans = frozenset({listed.launch.plan, other.launch.plan})
                 if other is not listed and (placed.class_dir, plans) not in self.warned:
                     self.warned.add((placed.class_dir, plans))
