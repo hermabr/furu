@@ -10,6 +10,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
+from unittest.mock import Mock
 from uuid import uuid4
 
 import pytest
@@ -1099,7 +1100,7 @@ def test_idle_workers_of_a_shared_slurm_pool_wait_as_its_scripts_ask(
         for backend in (two, three)
     ]
     manager.last_asked["p"] = two.pool()
-    workers = [cast(ServerConnection, object()) for _ in range(4)]
+    workers = [_slurm_worker(str(job)) for job in range(4)]
     # Each has been idle a second longer than the next.
     manager.idle = {worker: ("p", float(i)) for i, worker in enumerate(workers)}
     monkeypatch.setattr(manager_module.time, "monotonic", lambda: 10.0)
@@ -1111,9 +1112,7 @@ def test_idle_workers_of_a_shared_slurm_pool_wait_as_its_scripts_ask(
     # the script with 3 workers asks, the others as the more patient one.
     assert left() == [0 - 10, 50 - 9, 100 - 8, 100 - 7]
     # A busy worker ranks before every idle one.
-    manager.leases[cast(ServerConnection, object())] = _Lease(
-        [], cast(Job, None), "p", None, 0.0
-    )
+    manager.leases[_slurm_worker("4")] = _Lease([], cast(Job, None), "p", None, 0.0)
     assert left() == [0 - 10, 0 - 9, 50 - 8, 100 - 7]
     # Only the scripts that are connected count: here the one with 3 workers.
     del manager.scripts[0]
@@ -1125,6 +1124,11 @@ def test_idle_workers_of_a_shared_slurm_pool_wait_as_its_scripts_ask(
     assert left() == [math.inf] * 4
 
 
+def _slurm_worker(name: str) -> ServerConnection:
+    request = SimpleNamespace(path=f"/workers/p/{name}")
+    return cast(ServerConnection, Mock(state=State.OPEN, request=request))
+
+
 def test_the_manager_lets_go_of_a_slurm_worker_that_idles_too_long() -> None:
     manager = Manager(url="ws://unused", manager_dir=None)
     backend = SlurmWorkerBackend(
@@ -1133,7 +1137,7 @@ def test_the_manager_lets_go_of_a_slurm_worker_that_idles_too_long() -> None:
         idle_timeout_seconds=0.05,
     )
     manager.last_asked["p"] = backend.pool()
-    connection = cast(ServerConnection, type("Open", (), {"state": State.OPEN})())
+    connection = _slurm_worker("7")
 
     # Its handler returns, which closes the connection: the worker exits.
     assert manager._lease(connection, pool="p") is None
@@ -1575,6 +1579,34 @@ def test_a_slurm_pool_runs_no_more_jobs_than_its_scripts_ask_for(
         # A worker of an earlier manager, on top of the one this one started.
         with pytest.raises(ConnectionClosedOK):
             _connect_worker(manager.url, worker="100").recv(timeout=5)
+
+
+def test_workers_that_share_a_slurm_job_leave_together(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(SlurmWorkers, "_tick", lambda _: None)  # starts no workers
+    pool = SlurmWorkerBackend(
+        max_workers=2,
+        resources=SlurmResources(cpus_per_worker=1, workers_per_allocation=2),
+        idle_timeout_seconds=0.5,
+    ).pool()
+    with (
+        Manager.serve(
+            listen_host="127.0.0.1", connect_host="127.0.0.1", manager_dir=tmp_path
+        ) as manager,
+        _submit_over(manager, RunLeaf(value=1), pool=pool),
+    ):
+        busy = _connect_worker(manager.url, worker="100")
+        Job.model_validate_json(busy.recv(timeout=5))
+        idle = _connect_worker(manager.url, worker="100")
+        with pytest.raises(TimeoutError):  # its allocation is in use
+            idle.recv(timeout=1)
+        busy.send(JobCompletedResult().model_dump_json())
+        with pytest.raises(TimeoutError):  # waits as long as the one that finished
+            idle.recv(timeout=0.25)
+        for worker in (idle, busy):
+            with pytest.raises(ConnectionClosedOK):
+                worker.recv(timeout=5)
 
 
 def test_worker_dropped_by_manager_shutdown_does_not_fail_its_job() -> None:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import shlex
 import subprocess
 import sys
@@ -52,16 +53,27 @@ _FINISHED_STATES = frozenset(
     }
 )
 
+# Starts the workers that share an allocation, each with its own CPUs and GPUs.
+# They are not ranks of one program, which is what libraries take the variables
+# removed here to mean.
+_SRUN = (
+    'srun --label --cpus-per-task="$SLURM_CPUS_PER_TASK" --mem=0 --export=ALL '
+    "--mpi=none --kill-on-bad-exit=0 --wait=0 "
+    "/usr/bin/env -u SLURM_NTASKS -u SLURM_NPROCS -u SLURM_PROCID -u SLURM_LOCALID "
+)
+
 
 @dataclass(eq=False, slots=True)
 class _Pool:
     """One sbatch recipe's workers."""
 
     key: str
+    workers_per_allocation: int
     use_job_arrays: bool
     # What starts a worker: sbatch's arguments, and the script it reads.
     sbatch_args: tuple[str, ...]
     script: str
+    # The Slurm job of each worker: workers that share one repeat its id.
     job_ids: list[str] = field(default_factory=list)
     # Workers that connected since the last tick, which takes them into job_ids.
     connected: list[str] = field(default_factory=list)
@@ -76,7 +88,7 @@ class SlurmWorkers:
 
     One thread keeps all of them, so a tick asks Slurm once whatever the
     number of pools. Each worker is named after its Slurm job, and its output
-    is ``<directory>/<job id>.log``.
+    is ``<directory>/<job id>.log``. Workers that share a job share both.
     """
 
     def __init__(self, manager: Manager, directory: Path) -> None:
@@ -99,6 +111,7 @@ class SlurmWorkers:
         address = self._directory.parent / "address.json"
         self._pools[key] = _Pool(
             key=key,
+            workers_per_allocation=definition.workers_per_allocation,
             use_job_arrays=definition.use_job_arrays,
             sbatch_args=(
                 # A pool's workers serve every script that shares it.
@@ -117,7 +130,8 @@ class SlurmWorkers:
             # Workers run the manager's own furu, wherever it came from. All
             # they are told: where to find the manager, this one or a later
             # one, their pool, and their job's id for a name.
-            f"exec {shlex.quote(sys.executable)} -m furu.worker._cli "
+            f"exec {_SRUN if definition.workers_per_allocation > 1 else ''}"
+            f"{shlex.quote(sys.executable)} -m furu.worker._cli "
             f'{shlex.quote(str(address))} {shlex.quote(key)}/"{job_id}"\n',
         )
 
@@ -141,7 +155,7 @@ class SlurmWorkers:
         job_ids = [job_id for pool in self._pools.values() for job_id in pool.job_ids]
         try:
             states = _states(job_ids)
-            if pending := [j for j in job_ids if states.get(j) == "PENDING"]:
+            if pending := [j for j in set(job_ids) if states.get(j) == "PENDING"]:
                 slurm.run("scancel", *pending)
         except subprocess.SubprocessError as exc:
             logger.warning("could not cancel queued workers: %s", exc)
@@ -155,7 +169,8 @@ class SlurmWorkers:
         pools = list(self._pools.values())
         for pool in pools:
             while pool.connected:
-                if (worker := pool.connected.pop()) not in pool.job_ids:
+                worker = pool.connected.pop()
+                if pool.job_ids.count(worker) < pool.workers_per_allocation:
                     pool.job_ids.append(worker)
         with self._retried(pools):
             states = _states([job_id for pool in pools for job_id in pool.job_ids])
@@ -229,10 +244,13 @@ class SlurmWorkers:
                 pool.streak.clear()
 
         # Nothing when no script that shares the pool is left.
-        to_spawn = self._manager.demand(pool.key) - len(pool.job_ids)
+        per_job = pool.workers_per_allocation
+        missing = self._manager.demand(pool.key) - len(pool.job_ids)
+        to_spawn = math.ceil(missing / per_job)
         if to_spawn < 0:
-            # The newest of the workers that have not started.
-            queued = [j for j in reversed(pool.job_ids) if states.get(j) == "PENDING"]
+            # The newest of the jobs that have not started.
+            newest = dict.fromkeys(reversed(pool.job_ids))
+            queued = [j for j in newest if states.get(j) == "PENDING"]
             if to_cancel := queued[:-to_spawn]:
                 slurm.run("scancel", *to_cancel)
                 pool.job_ids[:] = [j for j in pool.job_ids if j not in to_cancel]
@@ -259,9 +277,10 @@ class SlurmWorkers:
             )
             job_id = submitted.strip().split(";", maxsplit=1)[0]
             if pool.use_job_arrays:
-                pool.job_ids.extend(f"{job_id}_{arr_i}" for arr_i in range(to_spawn))
+                jobs = [f"{job_id}_{arr_i}" for arr_i in range(to_spawn)]
             else:
-                pool.job_ids.append(job_id)
+                jobs = [job_id]
+            pool.job_ids += jobs * per_job
 
 
 def _states(job_ids: list[str]) -> dict[str, str]:

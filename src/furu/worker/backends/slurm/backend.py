@@ -56,6 +56,7 @@ class SlurmWorkerBackend:
                 assert_never(self.export)
         return SlurmPool(
             max_workers=self.max_workers,
+            workers_per_allocation=self.resources.workers_per_allocation,
             sbatch_args=[*self.resources.to_sbatch_args(), *export_args],
             pre_worker_commands=list(self.pre_worker_commands),
             use_job_arrays=self.use_job_arrays,

@@ -128,6 +128,7 @@ class SlurmPool(_Message):
 
     kind: Literal["slurm"] = "slurm"
     max_workers: int
+    workers_per_allocation: int
     sbatch_args: list[str]
     pre_worker_commands: list[str]
     use_job_arrays: bool
