@@ -1088,9 +1088,7 @@ def test_the_highest_priority_goes_first_and_asking_again_lifts_what_is_queued()
     assert not manager.dag.nodes
 
 
-def test_a_launch_sends_the_priority_in_its_environment(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_a_launch_sends_its_priority(monkeypatch: pytest.MonkeyPatch) -> None:
     sent = []
     submit = Run.submit
 
@@ -1099,10 +1097,17 @@ def test_a_launch_sends_the_priority_in_its_environment(
         return submit(self, *args)
 
     monkeypatch.setattr(Run, "submit", spy)
-    furu.build(RunLeaf(value=1), on=[LocalThreadWorkerBackend()])
-    monkeypatch.setenv("FURU_PRIORITY", "-3")
-    furu.build(RunLeaf(value=2), on=[LocalThreadWorkerBackend()])
-    assert sent == [0, -3]
+    on = [LocalThreadWorkerBackend()]
+    furu.build(RunLeaf(value=1), on=on)
+    furu.build(RunLeaf(value=2), on=on, priority=-3)
+    furu.create(RunLeaf(value=3), on=on, priority=10)
+    assert sent == [0, -3, 10]
+
+
+@pytest.mark.parametrize("verb", [furu.create, furu.build])
+def test_a_priority_without_workers_is_an_error(verb: Callable[..., object]) -> None:
+    with pytest.raises(ValueError, match="needs on="):
+        verb(RunLeaf(value=1), priority=0)
 
 
 @pytest.mark.parametrize("lifted", ["before", "after"])
