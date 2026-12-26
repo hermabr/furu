@@ -103,7 +103,8 @@ class _Script:
     # The plans it sent lines of, by file: its launch's, and one for each
     # process whose create() asked for specs.
     plans: dict[Path, _Plan] = field(default_factory=dict)
-    # How each spec it asked for runs while this script answers for it.
+    # How each spec that another script asked for first runs once this one
+    # answers for it.
     placed: dict[str, _Placed] = field(default_factory=dict)
 
     def send(self, message: _ToScript) -> None:
@@ -128,8 +129,8 @@ class _Stopped:
 
     # In the order the opened line of its working folder lists them.
     specs: list[str]
-    # The name of that folder.
-    run: str
+    # The folder that holds it.
+    folder: Path
     # Whether the script that answers for it has yet to say that it runs again.
     held: bool
     # When its working folder is next checked, and what the last check found:
@@ -337,7 +338,6 @@ class Manager:
             )
             for spec in group.specs:
                 holds[spec] = []
-                script.placed.setdefault(spec, placed)
                 if spec in self.gave_up:
                     self.gave_up.remove(spec)
                     self.placed[spec], self.asked_by[spec] = placed, [script]
@@ -345,6 +345,7 @@ class Manager:
                 elif spec in self.placed:
                     if script not in self.asked_by[spec]:
                         self.asked_by[spec].append(script)
+                        script.placed[spec] = placed
                 else:
                     self.placed[spec], self.asked_by[spec] = placed, [script]
                     # Otherwise it still runs for a script that left.
@@ -370,7 +371,8 @@ class Manager:
         ]
         by_hash = {spec.rpartition(":")[2]: spec for spec in specs}
         for run in runs:
-            attempt = attempt_lock.current(attempt_parent_in(class_dir, run))
+            folder = attempt_parent_in(class_dir, run)
+            attempt = attempt_lock.current(folder)
             hashes = [
                 spec
                 for opened in (read_events(attempt)[:1] if attempt else ())
@@ -387,13 +389,18 @@ class Manager:
                     for one in batch
                     for spec in self.dag.waiting_for([one])
                 ):
-                    self._stop(batch, run, held=False)
+                    self._stop(batch, folder, held=False)
 
-    def _stop(self, specs: list[str], run: str, *, held: bool) -> None:
-        stopped = _Stopped(specs, run, held)
-        self.stopped.append(stopped)
+    def _stop(self, specs: list[str], folder: Path, *, held: bool) -> None:
+        """Hold ``specs`` as one stopped batch for each script that answers for some."""
+        batches: dict[_Script, _Stopped] = {}
         for spec in specs:
-            self.stopped_in[spec] = stopped
+            script = self.asked_by[spec][0]
+            if script not in batches:
+                batches[script] = _Stopped([], folder, held)
+            batches[script].specs.append(spec)
+            self.stopped_in[spec] = batches[script]
+        self.stopped += batches.values()
 
     def _queue(self, spec: str) -> None:
         placed = self.placed[spec]
@@ -440,24 +447,31 @@ class Manager:
         self.gave_up.discard(spec)
         del self.placed[spec], self.asked_by[spec]
 
-    def _unask(self, script: _Script, spec: str) -> bool:
-        """``script`` no longer wants ``spec``; return whether nobody does.
+    def _unask(self, script: _Script, specs: list[str]) -> list[str]:
+        """``script`` no longer wants ``specs``; return the ones that nobody does.
 
-        If it answered for the spec, the next script that asked now does.
+        The next script that asked answers for the others it answered for.
         """
-        asked = self.asked_by[spec]
-        answered = asked[0] is script
-        asked.remove(script)
-        if not asked:
-            self._forget(spec)
-        elif answered:
-            queued = self._unqueue(spec)
-            self.placed[spec] = asked[0].placed[spec]
-            if queued:
-                self._queue(spec)
-            elif spec in self.stopped_in:
-                self.stopped_in[spec].held = False
-        return not asked
+        unwanted = []
+        handed_over: dict[_Stopped, None] = {}
+        for spec in specs:
+            asked = self.asked_by[spec]
+            answered = asked[0] is script
+            asked.remove(script)
+            if not asked:
+                self._forget(spec)
+                unwanted.append(spec)
+            elif answered:
+                queued = self._unqueue(spec)
+                self.placed[spec] = asked[0].placed[spec]
+                if queued:
+                    self._queue(spec)
+                elif spec in self.stopped_in:
+                    handed_over[self.stopped_in[spec]] = None
+        for stopped in handed_over:
+            self.stopped.remove(stopped)
+            self._stop(stopped.specs, stopped.folder, held=False)
+        return unwanted
 
     def _start_pool(self, key: str, definition: Pool) -> None:
         logger.info("starting pool %s", key)
@@ -525,9 +539,8 @@ class Manager:
                 reply = message.model_copy(update={"specs": specs, "blocked": blocked})
                 self.outbox.append((asked, reply))
                 # It counts them as ended, so they no longer run for it.
-                for spec in blocked:
-                    if self._unask(asked, spec):
-                        self.dag.complete(spec)
+                for spec in self._unask(asked, blocked):
+                    self.dag.complete(spec)
             self._queue_ready()
             self.lock.notify_all()
 
@@ -568,13 +581,12 @@ class Manager:
         when its create() finds it missing.
         """
         running = {spec for lease in self.leases.values() for spec in lease.specs}
-        dropped = 0
-        for spec, asked in list(self.asked_by.items()):
-            if script in asked and self._unask(script, spec) and spec not in running:
-                self.dag.complete(spec)
-                dropped += 1
+        theirs = [spec for spec, asked in self.asked_by.items() if script in asked]
+        dropped = [spec for spec in self._unask(script, theirs) if spec not in running]
+        for spec in dropped:
+            self.dag.complete(spec)
         self._queue_ready()
-        return dropped
+        return len(dropped)
 
     def notify(self, pool: str, message: WarningMessage | ErrorMessage) -> None:
         """Tell every script that uses ``pool``, e.g. that its workers fail."""
@@ -650,9 +662,7 @@ class Manager:
             for spec in theirs:
                 self._unstop(spec)  # found on disk when its script came back
                 told.setdefault(self.asked_by[spec][0], []).append(spec)
-            run = run_name([spec.rpartition(":")[2] for spec in lease.specs])
-            for specs in told.values():
-                self._stop(specs, run, held=True)
+            self._stop(theirs, lease.job.folder, held=True)
         self._queue_ready()
         seconds = time.monotonic() - lease.started
         for script, specs in told.items():
@@ -701,22 +711,20 @@ class Manager:
                     and not any(map(self.dag.waits, stopped.specs))
                 ):
                     stopped.look_at = now + _HELD_CHECK_INTERVAL_S
-                    due.append(
-                        (stopped, attempt_parent_in(placed.class_dir, stopped.run))
-                    )
+                    due.append(stopped)
         if not due:
             return False
         whys: list[str | None] = []
-        for _, folder in due:
+        for stopped in due:
             try:
-                attempt_lock.free(folder)
+                attempt_lock.free(stopped.folder)
             except (attempt_lock.HeldError, OSError, subprocess.SubprocessError) as exc:
                 whys.append(str(exc))
             else:
                 whys.append(None)
         next_look = time.monotonic() + _HELD_CHECK_INTERVAL_S
         with self.lock:
-            for (stopped, _), why in zip(due, whys):
+            for stopped, why in zip(due, whys):
                 stopped.look_at = next_look
                 # Not if its specs finished or were given up on meanwhile.
                 if why is not None and why != stopped.why and stopped in self.stopped:
@@ -897,13 +905,14 @@ class Manager:
         script = self.asked_by[specs[0]][0]
         label = _group_label(specs[0], len(specs))
         run = run_name([spec.rpartition(":")[2] for spec in specs])
+        folder = attempt_parent_in(placed.class_dir, run)
         for stopped in used:
-            if stopped.run != run:
+            if stopped.folder != folder:
                 reason = (
                     f"{label} starts in a new working folder: it holds specs of a "
                     "batch that stopped and is not that batch alone, so what the "
                     "batch had done is dropped. Its working folder stays in "
-                    f"attempts/: {attempt_parent_in(placed.class_dir, stopped.run)}"
+                    f"attempts/: {stopped.folder}"
                 )
                 logger.warning("%s", reason)
                 self.outbox.append((script, WarningMessage(reason=reason)))

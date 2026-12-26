@@ -1083,6 +1083,30 @@ def test_first_script_gives_up_on_what_only_it_found_missing() -> None:
     assert _leased(manager, GPU_POOL).specs == _ids([leaf])
 
 
+def test_a_stopped_batch_passes_to_the_scripts_that_still_want_its_specs() -> None:
+    objs = [BatchedRunLeaf(value=value) for value in range(2)]
+
+    def stopped(*wanted: tuple[Sequence[Spec], LocalThreadWorkerBackend]) -> Manager:
+        manager = Manager(url="ws://unused", manager_dir=None)
+        first, _ = _submit(manager, objs, backends=[CPU_POOL])
+        for index, (specs, backend) in enumerate(wanted, start=2):
+            _submit(manager, specs, backends=[backend], plan_path=_plan(f"e{index}"))
+        _end(manager, _leased(manager), JobFailedResult(error="boom"))
+        manager._drop(first)
+        manager.outbox.clear()
+        return manager
+
+    # One script wants all of it: it goes on in its working folder.
+    manager = stopped((objs, GPU_POOL))
+    assert _leased(manager, GPU_POOL).specs == _ids(objs)
+    assert _sent(manager) == []
+    # Neither of two has to wait for a worker of the other.
+    manager = stopped((objs[:1], GPU_POOL), (objs[1:], CPU_POOL))
+    assert manager.demand(CPU_POOL.pool_key) == 1
+    assert _leased(manager, CPU_POOL).specs == _ids(objs[1:])
+    assert _leased(manager, GPU_POOL).specs == _ids(objs[:1])
+
+
 def test_an_attempt_that_did_not_complete_waits_for_its_script_to_say_what_happens() -> (
     None
 ):
