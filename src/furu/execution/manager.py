@@ -184,7 +184,8 @@ class Manager:
         str, dict[int, OrderedDict[str, dict[_Plan, OrderedDict[str, None]]]]
     ] = field(default_factory=dict)
     # The same specs by who goes next: a heap for each pool and throttle. An
-    # entry that is no longer the spec's in ``queued`` counts for nothing.
+    # entry that is no longer the spec's in ``queued`` counts for nothing. The
+    # heaps go once nothing is queued, since a pool may never look at its own.
     queued: dict[str, _Entry] = field(default_factory=dict)
     leads: dict[str, dict[JobThrottle | None, list[_Entry]]] = field(
         default_factory=lambda: defaultdict(lambda: defaultdict(list))
@@ -457,6 +458,8 @@ class Manager:
                 del plans[placed.plan]
             if not plans:
                 del batches[batch.batch]
+        if not self.queued:
+            self.leads.clear()
         return True
 
     def _settle(self, heap: list[_Entry]) -> bool:
@@ -933,10 +936,7 @@ class Manager:
             for stopped in startable:
                 if len(specs) < batch.cap and stopped not in used:
                     room = batch.cap - len(specs)
-                    specs += sorted(
-                        filter(joins, stopped.specs),
-                        key=lambda spec: -self.dag.nodes[spec].priority,
-                    )[:room]
+                    specs += sorted(filter(joins, stopped.specs), key=self._rank)[:room]
                     used.append(stopped)
         taken = set(specs)
         for stopped in used:

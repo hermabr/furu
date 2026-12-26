@@ -1127,6 +1127,26 @@ def test_a_specs_own_priority_orders_jobs_of_equal_launches_and_is_not_inherited
     )
 
 
+def test_a_stopped_batch_that_is_cut_gives_its_highest_priority_first() -> None:
+    # They ran as one batch before their class dropped @furu.batched.
+    low, middle, high = specs = [Ranked(priority=value) for value in (1, 5, 10)]
+    folder = attempt_parent([low, high]) / "free__9f3c2a7d51b0e6a4"
+    folder.mkdir(parents=True)
+    events.start(folder, [low._artifact_hash, high._artifact_hash], _plan(), _plan())
+    manager = _manager(specs)
+
+    for spec in (high, middle, low):
+        lease = _leased(manager)
+        assert lease.specs == [spec.object_id]
+        _end(manager, lease)
+
+
+def test_a_pool_that_never_asks_does_not_keep_what_others_ran() -> None:
+    manager = _manager([SweepLeaf(value=0)], backends=[SMALL, LARGE])
+    _end(manager, _leased(manager, SMALL))
+    assert not manager.leads
+
+
 def test_a_launch_sends_its_priority(monkeypatch: pytest.MonkeyPatch) -> None:
     sent = []
     submit = Run.submit

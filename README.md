@@ -30,4 +30,4 @@ class Eval(furu.Spec):
 ```
 
 What it waits for does not move up with it. Specs with the same batch key need the
-same one.
+same one. Without `on=`, specs still run in the order they are listed.
