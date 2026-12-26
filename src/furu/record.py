@@ -11,9 +11,9 @@ launch listed does for them what a launch does, in its own file.
     {"worker": {"host": ..., "cpus": ..., "gpus": [...], ...}}
     {"metadata": fingerprint, "is": {"environment": {...}, ...}}
     {"value": fingerprint, "is": value}
-    {"run": name, "storage": root, "version": folder, "launch": id,
-     "metadata": fingerprint, "start": at, "end": at, "specs": [line, ...],
-     "loaded": [id, ...]}
+    {"run": name, "storage": root, "priority": int, "version": folder,
+     "launch": id, "metadata": fingerprint, "start": at, "end": at,
+     "specs": [line, ...], "loaded": [id, ...]}
 
 A run's line holds the plan line of each of its specs: its own fields and the
 ids it points to, never the specs upstream. Those are followed to their own
@@ -50,7 +50,7 @@ from furu.worker.messages import ProcessSettings
 def _process(metadata: Metadata) -> Line:
     """What a Metadata says of the process that runs create(), as a line.
 
-    Where the results go and which code counts are in each run's line.
+    Where the results go, its priority and which code counts are in each run's line.
     """
     how = ProcessSettings.from_metadata(metadata).model_dump(mode="json")
     return {"metadata": _hash_dict_deterministically(how), "is": how}
@@ -160,6 +160,7 @@ def batch(
     line: Line = {
         "run": run,
         "storage": str(lead._class_dir.parents[1]),
+        "priority": lead._metadata.priority,
         "version": version,
         "launch": plan.launch(),
         "metadata": _process(lead._metadata)["metadata"],

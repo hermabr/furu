@@ -310,6 +310,17 @@ class RunLeaf(Spec):
         return self.value
 
 
+class Ranked(Spec):
+    priority: int
+    of: RunLeaf | None = None
+
+    def metadata(self) -> furu.Metadata:
+        return furu.Metadata(priority=self.priority)
+
+    def create(self) -> int:
+        return self.priority
+
+
 class FlakyRunLeaf(Spec):
     value: int
     attempts_file: str
@@ -577,12 +588,12 @@ def test_a_submit_holds_each_line_once_and_what_each_group_shares() -> None:
     assert len(submit.lines) == len(set(submit.lines)) == 32 + 6 + 2
     groups = {group.class_dir: group for group in submit.groups}
     assert len(groups) == len(submit.groups) == 5
-    assert groups[sharing[0]._class_dir].specs == _ids(sharing)
+    assert list(groups[sharing[0]._class_dir].specs) == _ids(sharing)
     alone = groups[limited._class_dir]
     assert alone.pools == {cpu: Batch(batch=limited._stored_name, cap=1)}
     assert alone.throttle == JobThrottle(key=limited._stored_name, max_running=2)
     together = groups[batched[0]._class_dir]
-    assert together.specs == _ids(batched)
+    assert list(together.specs) == _ids(batched)
     assert together.pools[cpu].cap == 10 and together.throttle is None
     assert run.left == {spec for group in submit.groups for spec in group.specs}
 
@@ -727,7 +738,10 @@ def test_a_blocked_attempt_asks_for_what_it_found_missing_and_reruns_after_it() 
     assert asked.launch == _launch().model_copy(update={"plan": blocked.plan})
     assert asked.lines == blocked.lines
     # The leaf is listed, so that the found spec waits for it, and not new.
-    assert [group.specs for group in asked.groups] == [[found.object_id], _ids([leaf])]
+    assert [list(group.specs) for group in asked.groups] == [
+        [found.object_id],
+        _ids([leaf]),
+    ]
     assert rerun == RerunMessage(specs=_ids([lazy]), after=_ids([found]))
     assert run.left == set(_ids([lazy, leaf, found]))
 
@@ -746,7 +760,7 @@ def test_a_found_spec_does_not_wait_for_a_built_spec(built_here: bool) -> None:
     asked, _ = run.result(_result([lazy], blocked))
 
     assert isinstance(asked, SubmitMessage)
-    assert [group.specs for group in asked.groups] == [[found.object_id]]
+    assert [list(group.specs) for group in asked.groups] == [[found.object_id]]
 
 
 def test_an_attempt_that_found_only_built_specs_missing_reruns_at_the_next_poll() -> (
@@ -1086,6 +1100,31 @@ def test_the_highest_priority_goes_first_and_asking_again_lifts_what_is_queued()
         _end(manager, lease)
     assert order == _ids([leaves[3], parent, other, *leaves[:3], seed])
     assert not manager.dag.nodes
+
+
+def test_a_specs_own_priority_orders_jobs_of_equal_launches_and_is_not_inherited() -> (
+    None
+):
+    trains = [RunLeaf(value=value) for value in range(4)]
+    evaluation = Ranked(priority=1, of=trains[1])
+    small, big, stopped = (Ranked(priority=size) for size in (-2, 2, 3))
+    urgent = Ranked(priority=-9)
+    manager = Manager(url="ws://unused", manager_dir=None)
+    script, _ = _submit(manager, [stopped])
+    _end(manager, _leased(manager), JobFailedResult(error="boom"))
+    _submit(manager, [small, *trains, evaluation, big], plan_path=_plan("e2"))
+    _submit(manager, [urgent], plan_path=_plan("e3"), priority=1)
+
+    order = []
+    while (lease := _lease(manager)) is not None:
+        order += lease.specs
+        _end(manager, lease)
+        if lease.specs == [big.object_id]:
+            # Stopped, it goes before all that waits but has a lower one.
+            manager._rerun(script, RerunMessage(specs=[stopped.object_id]))
+    assert order == _ids(
+        [urgent, big, stopped, *trains[:2], evaluation, *trains[2:], small]
+    )
 
 
 def test_a_launch_sends_its_priority(monkeypatch: pytest.MonkeyPatch) -> None:

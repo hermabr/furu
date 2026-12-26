@@ -160,7 +160,8 @@ class JobThrottle(_Message):
 class Group(_Message):
     """Specs that run the same way, which is said once for all of them."""
 
-    specs: list[str]
+    # Each with the priority in its Metadata.
+    specs: dict[str, int]
     class_dir: Path
     process: ProcessSettings
     # The pools that can run them, and the batch each joins there. A spec
