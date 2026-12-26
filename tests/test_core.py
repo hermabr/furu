@@ -1099,6 +1099,12 @@ def test_metadata_defaults_to_project_config_storage_and_any_worker():
     assert node._metadata.storage == get_config().directories.anchored().objects
 
 
+@pytest.mark.parametrize("priority", [0.5, True])
+def test_a_priority_that_is_not_an_int_is_refused(priority: Any) -> None:
+    with pytest.raises(TypeError, match="priority must be an int"):
+        Metadata(priority=priority)
+
+
 def test_worker_here_counts_cuda_visible_devices(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1107,12 +1113,6 @@ def test_worker_here_counts_cuda_visible_devices(
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
     assert Worker.here().gpus == 0
     assert Worker.here().cpus >= 1
-
-
-@pytest.mark.parametrize("priority", [0.5, True])
-def test_a_priority_that_is_not_an_int_is_refused(priority: Any) -> None:
-    with pytest.raises(TypeError, match="priority must be an int"):
-        Metadata(priority=priority)
 
 
 def test_throttle_defaults_to_none():
