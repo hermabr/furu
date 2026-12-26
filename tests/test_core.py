@@ -10,7 +10,6 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import (
     FrozenInstanceError,
     dataclass,
-    fields,
     is_dataclass,
     replace,
 )
@@ -65,14 +64,6 @@ class Node(Spec):
 
     def create(self) -> str:
         return f"Node({self.name})"
-
-
-class ThrottleIdentityNode(Spec):
-    name: str
-    throttle = Throttle(max_running=1)
-
-    def create(self) -> str:
-        return self.name
 
 
 class WeightedNode(Node):
@@ -619,7 +610,6 @@ def test_reserved_field_name_raises_at_class_creation():
         "load_existing",
         "delete",
         "migrations",
-        "throttle",
     ):
         assert f"'{name}'" in message
 
@@ -1109,38 +1099,13 @@ def test_worker_here_counts_cuda_visible_devices(
     assert Worker.here().cpus >= 1
 
 
-def test_throttle_defaults_to_none():
-    assert Node(name="x").throttle is None
-
-
-def test_throttle_can_be_overridden_as_class_attribute():
-    class LimitedNode(Spec):
-        name: str
-        throttle = Throttle(max_running=5)
-
-        def create(self) -> str:
-            return self.name
-
-    assert LimitedNode(name="x").throttle == Throttle(max_running=5)
-    assert "throttle" not in {field.name for field in fields(LimitedNode)}
-
-
-def test_throttle_does_not_affect_object_identity():
-    original_throttle = ThrottleIdentityNode.throttle
-    before = ThrottleIdentityNode(name="x")
-    before_class_part = before._class_part
-    before_artifact_hash = before._artifact_hash
-    before_object_id = before.object_id
-
-    try:
-        ThrottleIdentityNode.throttle = Throttle(max_running=5)
-        after = ThrottleIdentityNode(name="x")
-    finally:
-        ThrottleIdentityNode.throttle = original_throttle
-
-    assert after._class_part == before_class_part
-    assert after._artifact_hash == before_artifact_hash
-    assert after.object_id == before_object_id
+@pytest.mark.parametrize("numbers", [(0, 0), (1, -1), (1, float("inf"))])
+def test_a_throttle_refuses_numbers_that_limit_nothing_or_everything(
+    numbers: tuple[int, float],
+) -> None:
+    max_running, min_seconds = numbers
+    with pytest.raises(ValueError, match="must be"):
+        Throttle(name="api", max_running=max_running, min_seconds=min_seconds)
 
 
 def test_runs_on_can_depend_on_fields():
