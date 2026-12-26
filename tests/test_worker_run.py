@@ -1152,6 +1152,90 @@ def test_lifted_specs_lead_a_batch_that_lower_ones_fill() -> None:
     assert _leased(manager, SMALL).specs == _ids([*lifted, *specs[:3]])
 
 
+def _give_way(manager: Manager) -> list[_Lease]:
+    """The jobs that are stopped when every busy worker's handler looks once."""
+    return [lease for lease in manager.leases.values() if manager._gives_way(lease)]
+
+
+KILLED = JobFailedResult(error="subprocess died: killed by signal 9 (SIGKILL)")
+
+
+def test_the_newest_of_the_least_urgent_jobs_gives_way_one_at_a_time() -> None:
+    *normal, background, urgent = [RunLeaf(value=value) for value in range(5)]
+    manager = _manager(normal)
+    oldest, middle, newest = [_leased(manager) for _ in normal]
+    _submit(manager, [background], plan_path=_plan("e2"), priority=-1)
+    assert _give_way(manager) == []
+    # It runs already, so asking again only protects it.
+    _submit(manager, normal[2:], plan_path=_plan("e3"), priority=5)
+    assert _give_way(manager) == []
+
+    _submit(manager, [urgent], plan_path=_plan("e4"), priority=5)
+    assert _give_way(manager) == [middle]
+    assert _give_way(manager) == []  # it has yet to end
+    _end(manager, middle, KILLED)
+    assert _leased(manager).specs == [urgent.object_id]
+    assert _give_way(manager) == []
+    assert not oldest.gives_way and not newest.gives_way
+
+
+@pytest.mark.parametrize("result", [KILLED, JobCompletedResult()])
+def test_a_job_that_gave_way_runs_again_without_a_failed_attempt_unless_it_was_done(
+    result: JobResult,
+) -> None:
+    leaf, urgent = RunLeaf(value=1), RunLeaf(value=2)
+    manager = _manager([leaf])
+    lease = _leased(manager)
+    _submit(manager, [urgent], plan_path=_plan("e2"), priority=1)
+    assert _give_way(manager) == [lease]
+    assert _give_way(manager) == []  # looked at again while it is being killed
+    _end(manager, lease, result)
+
+    (message,) = _sent(manager)
+    assert _leased(manager).specs == [urgent.object_id]
+    if result is KILLED:
+        assert isinstance(message, WarningMessage)
+        assert _leased(manager).specs == [leaf.object_id]
+    else:
+        assert isinstance(message, ResultMessage)
+        assert _lease(manager) is None
+
+
+def test_no_job_gives_way_for_one_that_would_not_start_or_that_an_idle_worker_takes() -> (
+    None
+):
+    limited = [LimitedRunLeaf(value=value) for value in range(3)]
+    manager = _manager(limited[:2])
+    first, second = _leased(manager), _leased(manager)
+    _submit(manager, limited[2:], plan_path=_plan("e2"), priority=1)
+    assert _give_way(manager) == []  # its throttle is full
+    _end(manager, first)
+    # A worker of the other pool that can run it.
+    manager.idle[cast(ServerConnection, None)] = (GPU_POOL.pool_key, 0.0)
+    assert _give_way(manager) == []
+    manager.idle.clear()
+    assert _give_way(manager) == [second]
+
+
+def test_a_job_whose_scripts_all_left_does_not_give_way() -> None:
+    manager = _manager([RunLeaf(value=1)])
+    _leased(manager)
+    _submit(manager, [RunLeaf(value=2)], plan_path=_plan("e2"), priority=1)
+    manager._drop(manager.scripts[0])
+    assert _give_way(manager) == []
+
+
+def test_no_second_job_gives_way_when_the_script_of_the_first_leaves() -> None:
+    manager = _manager([RunLeaf(value=1)])
+    _leased(manager)
+    leaving, _ = _submit(manager, [RunLeaf(value=2)], plan_path=_plan("e2"))
+    second = _leased(manager)
+    _submit(manager, [RunLeaf(value=3)], plan_path=_plan("e3"), priority=1)
+    assert _give_way(manager) == [second]
+    manager._drop(leaving)
+    assert _give_way(manager) == []
+
+
 def test_an_attempt_that_did_not_complete_waits_for_its_script_to_say_what_happens() -> (
     None
 ):
@@ -1336,8 +1420,8 @@ def _old_folder(ids: Sequence[str]) -> str:
         (30, LARGE, range(6, 26), False, range(26, 31)),
         # Only 3 are: it gets those and the stopped 5 as one batch of 8.
         (8, LARGE, [6, 7, 8, 1, 2, 3, 4, 5], True, []),
-        # 18 are: it gets those and specs 1 and 2, and 3 to 5 are unstarted.
-        (23, LARGE, [*range(6, 24), 1, 2], True, [3, 4, 5]),
+        # 18 are: the stopped 5 do not fit whole, so they continue on their own.
+        (23, LARGE, range(6, 24), False, range(1, 6)),
         # Alone it goes out as it was, and continues in its folder.
         (5, LARGE, range(1, 6), False, []),
         # Too large for the worker that asks, it is cut.
@@ -1365,6 +1449,24 @@ def test_a_worker_is_filled_with_unstarted_specs_then_stopped_batches(
     after = _lease(manager, SMALL)
     assert (after.specs if after else []) == [ids[number - 1] for number in then]
     assert _sent(manager) == []
+
+
+def test_an_urgent_spec_of_a_batch_too_large_for_the_worker_starts() -> None:
+    manager, ids = _stopped_sweep(7)
+    lease = _leased(manager, TINY)  # specs 6 and 7
+    _submit(
+        manager,
+        [SweepLeaf(value=3)],
+        backends=(TINY,),
+        plan_path=_plan("e2"),
+        priority=1,
+    )
+    assert _give_way(manager) == [lease]
+    _end(manager, lease, KILLED)
+
+    # Not 6 and 7 again, which fit whole: they would be stopped again.
+    assert _leased(manager, TINY).specs == [ids[2], ids[0]]
+    assert _give_way(manager) == []
 
 
 def test_a_new_manager_takes_up_the_working_folders_on_disk_once_they_are_free(

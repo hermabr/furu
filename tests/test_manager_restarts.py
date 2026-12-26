@@ -44,6 +44,21 @@ class GatedLeaf(Spec):
         return self.value
 
 
+class ResumingLeaf(Spec):
+    """Leaves a checkpoint and hangs; done once it finds that checkpoint."""
+
+    gate: str
+
+    def create(self) -> str:
+        checkpoint = self.directory.scratch / "checkpoint"
+        if checkpoint.exists():
+            return "resumed"
+        checkpoint.touch()
+        (Path(self.gate) / f"started-{os.getpid()}").touch()
+        time.sleep(60)
+        return "never stopped"
+
+
 def _starts(gate: Path) -> int:
     return len(list(gate.glob("started-*")))
 
@@ -80,7 +95,7 @@ def manager_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Pat
 
 
 @contextmanager
-def _create_in_thread(leaf: GatedLeaf) -> Generator[list[object]]:
+def _create_in_thread(leaf: Spec) -> Generator[list[object]]:
     outcome: list[object] = []
 
     def run() -> None:
@@ -133,6 +148,30 @@ def test_manager_restart_mid_job_lets_the_job_finish(
             stopping.join(timeout=30)
     assert outcome == [2]
     assert _starts(tmp_path) == 1
+
+
+def test_a_running_job_makes_room_for_an_urgent_one_and_then_resumes(
+    tmp_path: Path, manager_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(manager_module, "_IDLE_CHECK_INTERVAL_S", 0.05)
+    slow = ResumingLeaf(gate=str(tmp_path))
+    urgent = GatedLeaf(gate=str(tmp_path), value=4)
+    no_retries = get_config().model_copy(update={"max_retries_per_object": 0})
+    with (
+        override_config(no_retries),
+        _manager(manager_dir),  # its pool has one worker
+        _create_in_thread(slow) as slow_outcome,
+    ):
+        _wait_until(lambda: _starts(tmp_path) == 1)
+        monkeypatch.setenv("FURU_PRIORITY", "1")
+        with _create_in_thread(urgent) as urgent_outcome:
+            _wait_until(lambda: _starts(tmp_path) == 2)
+            assert not slow.done
+            (tmp_path / "open").touch()
+    assert urgent_outcome == [4]
+    assert slow_outcome == ["resumed"]
+    # One working folder: the first attempt was killed, so it has no end.
+    assert [e["event"] for e in events_of(slow)] == ["opened", "start", "start", "end"]
 
 
 _SCRIPT = """
