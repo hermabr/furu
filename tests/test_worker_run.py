@@ -1147,44 +1147,61 @@ class LaterSizedRunLeaf(SizedRunLeaf):
     pass
 
 
-def test_a_job_that_needs_more_slots_than_are_free_is_not_overtaken() -> None:
+def _slotted(objs: Sequence[Spec]) -> tuple[Manager, Callable[[str], _Lease | None]]:
+    """A manager asked for ``objs`` on workers of 8 slots, and what leases to one."""
     backend = SlurmWorkerBackend(
-        max_workers=3,
+        max_workers=4,
         resources=SlurmResources(cpus_per_worker=8, gpus=8, memory=MemoryPerNode(8)),
         slots=8,
     )
-    key = backend.pool_key
-    objs = [
-        *(SizedRunLeaf(gpus=1, value=value) for value in range(8)),
-        SizedRunLeaf(gpus=4, value=0),
-        *(LaterSizedRunLeaf(gpus=1, value=value) for value in range(4)),
-    ]
-    run = Run(backends={key: backend}, launch=_launch())
+    run = Run(backends={backend.pool_key: backend}, launch=_launch())
     submit = run.submit(run.place(objs), _lines(objs, objs), _plan())
     manager = Manager(url="ws://unused", manager_dir=None)
     script = _Script(cast(ServerConnection, None), pools=submit.pools)
     manager.scripts.append(script)
     manager.last_asked |= submit.pools
     manager._add(script, submit)
+    return manager, lambda worker: manager._hand_out(
+        cast(ServerConnection, object()), backend.pool_key, worker
+    )
+
+
+def test_a_job_that_needs_more_slots_than_are_free_is_not_overtaken() -> None:
+    manager, lease = _slotted(
+        [
+            *(SizedRunLeaf(gpus=1, value=value) for value in range(8)),
+            SizedRunLeaf(gpus=4, value=0),
+            *(LaterSizedRunLeaf(gpus=1, value=value) for value in range(4)),
+        ]
+    )
 
     def leases() -> list[_Lease]:
-        """Every job that worker ``w`` can start now."""
-        handed = iter(
-            lambda: manager._hand_out(cast(ServerConnection, object()), key, "w"), None
-        )
-        return [lease for lease in handed if lease is not None]
+        return list(iter(lambda: lease("w"), None))
 
-    # 16 slots of work are two allocations, not one for each of the 13 jobs.
-    assert manager.demand(key) == 2
     small = leases()
     assert [lease.slots for lease in small] == [1] * 8
-    for lease in small[:3]:
-        _end(manager, lease)
+    for ended in small[:3]:
+        _end(manager, ended)
     assert leases() == []  # three slots are free, and the next job needs four
-    for lease in small[3:]:
-        _end(manager, lease)
+    for ended in small[3:]:
+        _end(manager, ended)
     assert [lease.slots for lease in leases()] == [4, 1, 1, 1, 1]
-    assert manager.demand(key) == 1
+
+
+@pytest.mark.parametrize(
+    ("sizes", "workers"),
+    [([1] * 8, 1), ([1] * 9, 2), ([4, 1, 1, 1, 1], 1), ([5, 5, 5], 3), ([8] * 9, 4)],
+)
+def test_demand_is_how_many_workers_the_jobs_fill(
+    sizes: list[int], workers: int
+) -> None:
+    objs = [SizedRunLeaf(gpus=size, value=value) for value, size in enumerate(sizes)]
+    manager, lease = _slotted(objs)
+    (pool,) = manager.last_asked
+
+    assert manager.demand(pool) == workers
+    # A job that is running takes the same room as one that waits.
+    assert lease("w") is not None and manager.demand(pool) == workers
 
 
 def test_the_manager_lets_go_of_a_slurm_worker_that_idles_too_long() -> None:
