@@ -238,6 +238,26 @@ def test_slurm_resources_emit_node_count() -> None:
     ]
 
 
+def test_workers_that_share_an_allocation_split_it_evenly() -> None:
+    resources = SlurmResources(
+        cpus_per_worker=4,
+        workers_per_allocation=8,
+        memory=MemoryPerNode(500),
+        gpus=1,
+    )
+    backend = _slurm_backend(resources=resources)
+    assert backend.worker == Worker(cpus=4, gpus=1, memory_gib=62)
+    assert backend.pool().sbatch_args == [
+        "--nodes=1",
+        "--ntasks=8",
+        "--cpus-per-task=4",
+        "--mem=500G",
+        "--gpus-per-task=1",
+    ]
+    with pytest.raises(ValueError, match="nodes=1"):
+        replace(resources, nodes=2)
+
+
 def test_prepare_snapshot_builds_the_extracted_commits_venv(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -616,6 +636,37 @@ def test_worker_of_an_earlier_manager_replaces_a_queued_one(
     assert _read_records(record_file)[-1] == {"executable": "scancel", "argv": ["100"]}
 
 
+@pytest.mark.parametrize("arrays", [True, False])
+def test_slurm_workers_count_each_worker_of_an_allocation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, arrays: bool
+) -> None:
+    record_file, active_file = _install_fake_slurm(tmp_path, monkeypatch)
+    manager = _StubManager(3)
+    workers = _workers(
+        tmp_path,
+        monkeypatch,
+        manager,
+        resources=SlurmResources(cpus_per_worker=1, workers_per_allocation=2),
+        use_job_arrays=arrays,
+    )
+    (key,) = workers._pools
+    workers._tick()
+    first, second = ("100_0", "100_1") if arrays else ("100", "101")
+    assert sorted(_job_ids(workers)) == [first, first, second, second]
+
+    # Of an earlier manager's allocation, only the workers that came back count.
+    active_file.write_text(f"42\n{first}\n{second} PENDING\n")
+    workers.connected(key, "42")
+    manager.demand_of = 4
+    workers._tick()  # one worker too many, but not a whole allocation
+    assert sorted(_job_ids(workers)) == [first, first, second, second, "42"]
+    workers.connected(key, "42")
+    workers.connected(key, "42")  # it can lose its connection and come back
+    workers._tick()
+    assert _job_ids(workers) == [first, first, "42", "42"]
+    assert _read_records(record_file)[-1] == {"executable": "scancel", "argv": [second]}
+
+
 def test_slurm_workers_never_cancel_running_workers(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -769,6 +820,61 @@ class SlurmEndToEndLeaf(furu.Spec):
 
     def create(self) -> str:
         return f"{self.value}:{os.environ['SLURM_JOB_ID']}"
+
+
+class SlurmMeetingLeaf(furu.Spec):
+    """Says whether another one ran at the same time."""
+
+    index: int
+    folder: str
+
+    def create(self) -> tuple[bool, set[str]]:
+        folder = Path(self.folder)
+        (folder / str(self.index)).touch()
+        deadline = time.monotonic() + 20
+        while not (met := (folder / str(1 - self.index)).exists()):
+            if time.monotonic() > deadline:
+                break
+            time.sleep(0.05)
+        ranks = {"SLURM_NTASKS", "SLURM_NPROCS", "SLURM_PROCID", "SLURM_LOCALID"}
+        return met, ranks & os.environ.keys()
+
+
+def test_one_allocation_runs_several_jobs_at_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    record_file, _active_file = _install_fake_slurm(tmp_path, monkeypatch)
+    monkeypatch.setenv("FURU_FAKE_SLURM_LAUNCH", "1")
+    monkeypatch.setenv("SLURM_NTASKS", "2")
+    monkeypatch.setenv("SLURM_CPUS_PER_TASK", "1")
+    monkeypatch.setattr(run_module, "_prepare_snapshot", lambda _: CodeLocation.here())
+    backend = _slurm_backend(
+        resources=SlurmResources(cpus_per_worker=1, workers_per_allocation=2)
+    )
+    (tmp_path / "meet").mkdir()
+
+    with Manager.serve(
+        listen_host="127.0.0.1",
+        connect_host="127.0.0.1",
+        manager_dir=tmp_path / "manager",
+    ) as manager:
+        monkeypatch.setattr(
+            run_module,
+            "_connect_to_manager",
+            lambda: connect(manager.url, max_size=None),
+        )
+        # And no library can take the two for ranks of one program.
+        assert (
+            furu.create(
+                [
+                    SlurmMeetingLeaf(index=i, folder=str(tmp_path / "meet"))
+                    for i in (0, 1)
+                ],
+                on=[backend],
+            )
+            == [(True, set())] * 2
+        )
+    assert len(_sbatch_records(record_file)) == 1
 
 
 def test_create_on_slurm_goes_through_the_manager_to_a_worker_that_outlives_it(
@@ -960,6 +1066,21 @@ def _install_fake_slurm(
                         print(f"{job_id}_{task_id} {state}")
             else:
                 print(f"{job_id}_{task_spec} {state}")
+        """,
+    )
+    _write_executable(
+        bin_dir / "srun",
+        """
+        import os
+        import subprocess
+        import sys
+
+        command = sys.argv[sys.argv.index("/usr/bin/env"):]
+        tasks = [
+            subprocess.Popen(command, env=os.environ | {"SLURM_PROCID": str(task)})
+            for task in range(int(os.environ["SLURM_NTASKS"]))
+        ]
+        sys.exit(max(task.wait() for task in tasks))
         """,
     )
     _write_executable(bin_dir / "scontrol", 'print("ClusterName             = fake")')

@@ -605,6 +605,8 @@ class Manager:
                 result = JobFailedResult(error=f"worker {worker} disconnected")
             with self.lock:
                 del self.leases[connection]
+                # Idle at once: the workers it shares a job with look for it.
+                self.idle[connection] = (pool, time.monotonic())
                 if isinstance(result, JobCompletedResult) and self.slurm is not None:
                     self.slurm.job_completed(pool)
                 self._finish(lease, result)
@@ -773,16 +775,27 @@ class Manager:
         workers, where one script has 10 wait 100 s and another has 20 wait
         50 s, 10 leave after 50 s. With no script connected, the last to ask
         counts. A local pool's threads always stay.
+
+        Workers that share a Slurm job, and so a name, leave together: none
+        while one is busy, then all when the last to finish may.
         """
+
+        def together(worker: ServerConnection) -> bool:
+            assert worker.request is not None and connection.request is not None
+            return worker.request.path == connection.request.path
+
+        if any(map(together, self.leases)):
+            return math.inf
         idle = [worker for worker, (its, _) in self.idle.items() if its == pool]
+        last = [worker for worker in idle if together(worker)][-1]
         busy = sum(lease.pool == pool for lease in self.leases.values())
-        rank = busy + len(idle) - idle.index(connection)
+        rank = busy + len(idle) - idle.index(last)
         waits = [
             a.idle_timeout_seconds if isinstance(a, SlurmPool) else math.inf
             for a in self.asked(pool) or [self.last_asked[pool]]
             if a.max_workers >= rank
         ]
-        return max(waits, default=0.0) + self.idle[connection][1] - time.monotonic()
+        return max(waits, default=0.0) + self.idle[last][1] - time.monotonic()
 
     def _job(self, specs: list[str]) -> Job:
         """The job that runs ``specs``: their lines and the lines their fields reach."""
