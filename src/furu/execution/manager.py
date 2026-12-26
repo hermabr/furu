@@ -91,6 +91,8 @@ _HELD_CHECK_INTERVAL_S = 30.0
 type _ToScript = ResultMessage | GaveUpMessage | WarningMessage | ErrorMessage
 # The launch's priority and the spec's own, negated: the least goes first.
 type _Rank = tuple[int, int]
+# A queued spec, after its rank and a number that puts the first queued first.
+type _Entry = tuple[_Rank, int, str]
 
 
 @dataclass(eq=False, slots=True)
@@ -181,11 +183,10 @@ class Manager:
     unstarted: dict[
         str, dict[int, OrderedDict[str, dict[_Plan, OrderedDict[str, None]]]]
     ] = field(default_factory=dict)
-    # Which of them goes next: each one's rank and when it was queued, and heaps
-    # of those by pool and throttle. One that was taken out stays in its heaps
-    # until it comes first.
-    queued: dict[str, tuple[_Rank, int, str]] = field(default_factory=dict)
-    leads: dict[str, dict[JobThrottle | None, list[tuple[_Rank, int, str]]]] = field(
+    # The same specs by who goes next: a heap for each pool and throttle. An
+    # entry that is no longer the spec's in ``queued`` counts for nothing.
+    queued: dict[str, _Entry] = field(default_factory=dict)
+    leads: dict[str, dict[JobThrottle | None, list[_Entry]]] = field(
         default_factory=lambda: defaultdict(lambda: defaultdict(list))
     )
     tickets: count[int] = field(default_factory=count)
@@ -445,22 +446,20 @@ class Manager:
 
     def _unqueue(self, spec: str) -> bool:
         """Take ``spec`` out of the queue; return whether it was there."""
-        if self.queued.pop(spec, None) is None:
+        if (entry := self.queued.pop(spec, None)) is None:
             return False
         placed = self.placed[spec]
         for pool, batch in placed.pools.items():
-            for batches in self.unstarted.get(pool, {}).values():
-                plans = batches.get(batch.batch, {})
-                queue = plans.get(placed.plan, {})
-                if spec in queue:
-                    del queue[spec]
-                    if not queue:
-                        del plans[placed.plan]
-                    if not plans:
-                        del batches[batch.batch]
+            batches = self.unstarted[pool][-entry[0][0]]
+            plans = batches[batch.batch]
+            del plans[placed.plan][spec]
+            if not plans[placed.plan]:
+                del plans[placed.plan]
+            if not plans:
+                del batches[batch.batch]
         return True
 
-    def _settle(self, heap: list[tuple[_Rank, int, str]]) -> bool:
+    def _settle(self, heap: list[_Entry]) -> bool:
         """Bring a spec that is queued to the front of ``heap``, if there is one."""
         while heap and self.queued.get(heap[0][-1]) is not heap[0]:
             heappop(heap)

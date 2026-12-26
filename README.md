@@ -20,3 +20,14 @@ default is 0. To move up something that is already queued, ask for just that in 
 second script with a higher number. What it waits for moves up too. Running jobs are
 left alone. Local workers serve a single launch, so there it changes nothing. Without
 `on=` it is an error.
+
+Within a launch, and between launches of equal priority, a spec can go before others:
+
+```python
+class Eval(furu.Spec):
+    def metadata(self) -> furu.Metadata:
+        return furu.Metadata(priority=1)  # 0 by default
+```
+
+What it waits for does not move up with it. Specs with the same batch key need the
+same one.

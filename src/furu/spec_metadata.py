@@ -45,3 +45,7 @@ class Metadata:
     reuse: Reuse = "same_environment"
     code_version: CodeVersion = field(default_factory=lambda: get_config().code_version)
     priority: int = 0
+
+    def __post_init__(self) -> None:
+        if type(self.priority) is not int:
+            raise TypeError(f"priority must be an int, got {self.priority!r}")

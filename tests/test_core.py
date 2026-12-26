@@ -1109,6 +1109,12 @@ def test_worker_here_counts_cuda_visible_devices(
     assert Worker.here().cpus >= 1
 
 
+@pytest.mark.parametrize("priority", [0.5, True])
+def test_a_priority_that_is_not_an_int_is_refused(priority: Any) -> None:
+    with pytest.raises(TypeError, match="priority must be an int"):
+        Metadata(priority=priority)
+
+
 def test_throttle_defaults_to_none():
     assert Node(name="x").throttle is None
 
