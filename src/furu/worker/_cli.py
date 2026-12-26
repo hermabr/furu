@@ -1,8 +1,12 @@
-"""A Slurm worker: ``python -m furu.worker._cli <address.json> <pool>/<worker>``."""
+"""A Slurm worker: ``python -m furu.worker._cli <address.json> <pool>/<worker> <slots>``.
+
+It connects once for each slot, and each connection runs one job at a time.
+"""
 
 import json
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from websockets.exceptions import InvalidHandshake
@@ -30,4 +34,6 @@ def main(address: Path, name: str) -> None:
 
 
 if __name__ == "__main__":
-    main(Path(sys.argv[1]), sys.argv[2])
+    address, name, slots = Path(sys.argv[1]), sys.argv[2], int(sys.argv[3])
+    with ThreadPoolExecutor(slots) as pool:
+        list(pool.map(main, [address] * slots, [name] * slots))

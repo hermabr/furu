@@ -44,7 +44,7 @@ from furu.storage._layout import (
 from furu.worker import _cli
 from furu.worker.backends.local import LocalThreadWorkerBackend
 from furu.worker.backends.slurm.backend import SlurmWorkerBackend
-from furu.worker.backends.slurm.resources import SlurmResources
+from furu.worker.backends.slurm.resources import MemoryPerNode, SlurmResources
 from furu.worker.execute import ChildSlot
 from furu.worker.loop import worker_loop
 from furu.worker.messages import (
@@ -185,6 +185,7 @@ def _submit(
         pools={key: LocalPool(max_workers=max_workers) for key in run.backends},
     )
     manager.scripts.append(script)
+    manager.last_asked |= script.pools
     manager._add(script, message)
     return script, run
 
@@ -206,7 +207,8 @@ def _lease(
     # As Manager._lease does: the stopped batches that are due are checked
     # first, without the lock.
     manager._check_stopped(backend.pool_key)
-    return manager._hand_out(cast(ServerConnection, object()), backend.pool_key)
+    connection = cast(ServerConnection, object())
+    return manager._hand_out(connection, backend.pool_key, str(id(connection)))
 
 
 def _leased(manager: Manager, backend: LocalThreadWorkerBackend = CPU_POOL) -> _Lease:
@@ -1099,22 +1101,27 @@ def test_idle_workers_of_a_shared_slurm_pool_wait_as_its_scripts_ask(
         for backend in (two, three)
     ]
     manager.last_asked["p"] = two.pool()
-    workers = [cast(ServerConnection, object()) for _ in range(4)]
+    workers = [str(index) for index in range(4)]
     # Each has been idle a second longer than the next.
-    manager.idle = {worker: ("p", float(i)) for i, worker in enumerate(workers)}
+    manager.idle = {
+        cast(ServerConnection, object()): ("p", worker, float(worker))
+        for worker in workers
+    }
     monkeypatch.setattr(manager_module.time, "monotonic", lambda: 10.0)
 
     def left() -> list[float]:
-        return [manager._idle_left(worker, "p") for worker in workers]
+        return [manager._idle_left("p", worker) for worker in workers]
 
     # The longest idle is the 4th, which no script asks for. The 3rd waits as
     # the script with 3 workers asks, the others as the more patient one.
     assert left() == [0 - 10, 50 - 9, 100 - 8, 100 - 7]
     # A busy worker ranks before every idle one.
     manager.leases[cast(ServerConnection, object())] = _Lease(
-        [], cast(Job, None), "p", None, 0.0
+        [], cast(Job, None), "p", "busy", 1, None, 0.0
     )
     assert left() == [0 - 10, 0 - 9, 50 - 8, 100 - 7]
+    # One with a job in another of its slots stays.
+    assert manager._idle_left("p", "busy") == math.inf
     # Only the scripts that are connected count: here the one with 3 workers.
     del manager.scripts[0]
     assert left() == [0 - 10, 0 - 9, 50 - 8, 50 - 7]
@@ -1123,6 +1130,61 @@ def test_idle_workers_of_a_shared_slurm_pool_wait_as_its_scripts_ask(
     assert left() == [0 - 10, 0 - 9, 0 - 8, 100 - 7]
     manager.last_asked["p"] = LocalPool(max_workers=9)
     assert left() == [math.inf] * 4
+
+
+class SizedRunLeaf(Spec):
+    gpus: int
+    value: int
+
+    def runs_on(self, worker: Worker) -> bool:
+        return worker.gpus >= self.gpus
+
+    def create(self) -> str:
+        return "x"
+
+
+class LaterSizedRunLeaf(SizedRunLeaf):
+    pass
+
+
+def test_a_job_that_needs_more_slots_than_are_free_is_not_overtaken() -> None:
+    backend = SlurmWorkerBackend(
+        max_workers=3,
+        resources=SlurmResources(cpus_per_worker=8, gpus=8, memory=MemoryPerNode(8)),
+        slots=8,
+    )
+    key = backend.pool_key
+    objs = [
+        *(SizedRunLeaf(gpus=1, value=value) for value in range(8)),
+        SizedRunLeaf(gpus=4, value=0),
+        *(LaterSizedRunLeaf(gpus=1, value=value) for value in range(4)),
+    ]
+    run = Run(backends={key: backend}, launch=_launch())
+    submit = run.submit(run.place(objs), _lines(objs, objs), _plan())
+    manager = Manager(url="ws://unused", manager_dir=None)
+    script = _Script(cast(ServerConnection, None), pools=submit.pools)
+    manager.scripts.append(script)
+    manager.last_asked |= submit.pools
+    manager._add(script, submit)
+
+    def leases() -> list[_Lease]:
+        """Every job that worker ``w`` can start now."""
+        handed = iter(
+            lambda: manager._hand_out(cast(ServerConnection, object()), key, "w"), None
+        )
+        return [lease for lease in handed if lease is not None]
+
+    # 16 slots of work are two allocations, not one for each of the 13 jobs.
+    assert manager.demand(key) == 2
+    small = leases()
+    assert [lease.slots for lease in small] == [1] * 8
+    for lease in small[:3]:
+        _end(manager, lease)
+    assert leases() == []  # three slots are free, and the next job needs four
+    for lease in small[3:]:
+        _end(manager, lease)
+    assert [lease.slots for lease in leases()] == [4, 1, 1, 1, 1]
+    assert manager.demand(key) == 1
 
 
 def test_the_manager_lets_go_of_a_slurm_worker_that_idles_too_long() -> None:
@@ -1136,7 +1198,7 @@ def test_the_manager_lets_go_of_a_slurm_worker_that_idles_too_long() -> None:
     connection = cast(ServerConnection, type("Open", (), {"state": State.OPEN})())
 
     # Its handler returns, which closes the connection: the worker exits.
-    assert manager._lease(connection, pool="p") is None
+    assert manager._lease(connection, pool="p", worker="w") is None
 
 
 def test_each_script_answers_for_its_own_specs_of_a_batch_that_did_not_complete() -> (
@@ -1367,7 +1429,7 @@ def test_slurm_is_asked_about_a_jobs_working_folder_without_the_managers_lock(
     monkeypatch.setattr(slurm, "run", answer)
     connection = cast(ServerConnection, type("Open", (), {"state": State.OPEN})())
 
-    lease = manager._lease(connection, pool=SMALL.pool_key)
+    lease = manager._lease(connection, pool=SMALL.pool_key, worker="w")
 
     assert lease is not None and lease.specs == _ids(started)
     assert ran == [("squeue", True), ("sacct", True)]
@@ -1399,7 +1461,7 @@ def test_a_slow_probe_does_not_starve_handing_out_a_lease(
     monkeypatch.setattr(attempt_lock, "free", slow_free)
     connection = cast(ServerConnection, type("Open", (), {"state": State.OPEN})())
 
-    lease = manager._lease(connection, pool=SMALL.pool_key)
+    lease = manager._lease(connection, pool=SMALL.pool_key, worker="w")
 
     assert lease is not None
     assert set(lease.specs) == set(_ids([*started, extra]))

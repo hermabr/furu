@@ -28,7 +28,7 @@ from furu.execution.launch import missing
 from furu.logging import _display_path, get_logger
 from furu.resources import Worker
 from furu.utils import error_summary, format_duration
-from furu.worker.backends.protocol import WorkerBackend, can_run
+from furu.worker.backends.protocol import WorkerBackend, share_for
 from furu.worker.messages import (
     Batch,
     ErrorMessage,
@@ -97,9 +97,9 @@ class Run:
         nowhere = []
         for obj in objs:
             pools = tuple(
-                (key, batch_of(obj, backend.worker, self.firsts))
+                (key, *batch_of(obj, share.worker, self.firsts), share)
                 for key, backend in self.backends.items()
-                if can_run(backend, obj)
+                if (share := share_for(backend, obj)) is not None
             )
             if not pools:
                 nowhere.append(obj.object_id)
@@ -118,7 +118,10 @@ class Run:
                     class_dir=obj._class_dir,
                     process=ProcessSettings.from_metadata(metadata),
                     pools={
-                        key: Batch(batch=name, cap=cap) for key, (name, cap) in pools
+                        key: Batch(
+                            batch=name, cap=cap, slots=share.slots, step=share.step
+                        )
+                        for key, name, cap, share in pools
                     },
                     throttle=None
                     if throttle is None

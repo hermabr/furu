@@ -324,6 +324,46 @@ def test_kill_takes_down_what_the_job_forked(
         job.join()
 
 
+# Stands in for srun: what it starts is out of reach of a kill of its own
+# process group, and is killed when it is asked to stop.
+_FAKE_STEP = """
+import os, signal, subprocess, sys
+step = subprocess.Popen(sys.argv[1:], start_new_session=True)
+signal.signal(signal.SIGTERM, lambda *_: os.killpg(step.pid, signal.SIGKILL))
+sys.exit(step.wait() and 137)
+"""
+
+
+def test_a_job_in_a_step_is_killed_through_srun_and_leaves_no_warm_child(
+    child_slot: ChildSlot, tmp_path: Path
+) -> None:
+    def run(obj: Spec) -> JobResult:
+        step = (sys.executable, "-c", _FAKE_STEP)
+        job = _job([obj]).model_copy(update={"step": step})
+        return child_slot.run(job, cancelled=threading.Event())
+
+    leaf = SubprocessEnvLeaf(variable_name="FURU_TEST_VARIABLE", variable_value="x")
+    assert isinstance(run(leaf), JobCompletedResult)
+    # Its share of the allocation is free for other jobs.
+    assert child_slot._child is None and not _alive(_pid_and_value(leaf)[0])
+
+    pid_file = tmp_path / "helper.pid"
+    forking = SubprocessForkingLeaf(pid_file=str(pid_file))
+    results: list[JobResult] = []
+    job = threading.Thread(target=lambda: results.append(run(forking)))
+    job.start()
+    deadline = time.monotonic() + 10
+    while not pid_file.exists() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    child_slot.kill()
+    job.join(timeout=10)
+    (result,) = results
+    assert isinstance(result, JobFailedResult)
+    assert result.error.endswith("subprocess died: exited with code 137")
+    (left,) = list_names(attempt_parent([forking]))
+    assert left.startswith("free__")
+
+
 def test_subprocess_blocked_dependency_is_relayed(child_slot: ChildSlot) -> None:
     parent = SubprocessBlockedParent()
     dependency = SubprocessDependencyLeaf()
