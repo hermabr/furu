@@ -30,7 +30,9 @@ logger = get_logger("run")
 _MANAGER_RETRY_INTERVAL_S = 3.0
 
 
-def run_on_workers(objs: Sequence[Spec], backends: Sequence[WorkerBackend]) -> None:
+def run_on_workers(
+    objs: Sequence[Spec], backends: Sequence[WorkerBackend], priority: int = 0
+) -> None:
     """Build ``objs`` on ``backends``' workers, through the furu manager.
 
     When the connection to the manager drops, plan again from disk, exactly
@@ -94,6 +96,7 @@ def run_on_workers(objs: Sequence[Spec], backends: Sequence[WorkerBackend]) -> N
                     config=get_config().anchored(),
                     code=code,
                     asked=asked,
+                    priority=priority,
                 ),
             )
             # Placed before the plan is written: a launch that no pool can
