@@ -1,6 +1,8 @@
 """A Slurm worker: ``python -m furu.worker._cli <address.json> <pool>/<worker> <slots>``.
 
-It connects once for each slot, and each connection runs one job at a time.
+It connects once for each slot, and each connection runs one job at a time. If
+its manager goes away it finishes the jobs of every slot before it looks for the
+next one, which would not know which slots are taken.
 """
 
 import json
@@ -18,13 +20,15 @@ _FIND_MANAGER_S = 60.0
 _RETRY_INTERVAL_S = 3.0
 
 
-def main(address: Path, name: str) -> None:
+def main(address: Path, name: str, slots: int) -> None:
     """Work for the manager that ``address`` names, and for the next if it goes away."""
     deadline = time.monotonic() + _FIND_MANAGER_S
     while True:
         try:
             url = json.loads(address.read_text(encoding="utf-8"))["url"]
-            if not worker_loop(f"{url}/workers/{name}"):
+            with ThreadPoolExecutor(slots) as pool:
+                lost = list(pool.map(worker_loop, [f"{url}/workers/{name}"] * slots))
+            if not any(lost):
                 return
             deadline = time.monotonic() + _FIND_MANAGER_S
         except (OSError, json.JSONDecodeError, InvalidHandshake):  # not up yet
@@ -34,6 +38,4 @@ def main(address: Path, name: str) -> None:
 
 
 if __name__ == "__main__":
-    address, name, slots = Path(sys.argv[1]), sys.argv[2], int(sys.argv[3])
-    with ThreadPoolExecutor(slots) as pool:
-        list(pool.map(main, [address] * slots, [name] * slots))
+    main(Path(sys.argv[1]), sys.argv[2], int(sys.argv[3]))

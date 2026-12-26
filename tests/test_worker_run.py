@@ -1942,7 +1942,7 @@ def test_slurm_worker_fails_when_no_manager_answers(
     address.write_text('{"url": "ws://127.0.0.1:1"}')
 
     with pytest.raises(ConnectionRefusedError):
-        _cli.main(address, "slurm:abc/100_0")
+        _cli.main(address, "slurm:abc/100_0", 1)
 
 
 @pytest.mark.parametrize("dies", [False, True])
@@ -1977,7 +1977,7 @@ def test_slurm_worker_that_loses_its_manager_finishes_its_job_and_serves_the_nex
         publisher = threading.Thread(target=publish_next)
         publisher.start()
         # The second manager has one job for it, then no more: it exits.
-        _cli.main(address, "slurm:abc/100_0")
+        _cli.main(address, "slurm:abc/100_0", 1)
         publisher.join()
 
     assert leaf.done

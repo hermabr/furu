@@ -24,7 +24,8 @@ class SlurmWorkerBackend:
     fewest slots whose share of the CPUs, GPUs and memory its ``runs_on``
     takes, and runs in a Slurm step that holds it to that share: 8 GPUs in 8
     slots run eight 1-GPU jobs, then a 4-GPU job beside four 1-GPU ones. Slurm
-    hands out whole cores, so give each slot at least one.
+    hands out whole cores, so give each slot whole ones: 2 CPUs where a core has
+    2 threads.
     """
 
     max_workers: int

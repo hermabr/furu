@@ -947,34 +947,48 @@ class Manager:
             return [s.pools[pool] for s in self.scripts if pool in s.pools]
 
     def demand(self, pool: str) -> int:
-        """Workers ``pool`` should have: busy ones plus what the jobs it could
-        start need, by their slots in total and not by how they pack."""
+        """Workers ``pool`` should have: busy ones, and as many more as the jobs
+        it could start need once those have filled the free slots."""
         with self.lock:
             max_workers = max((a.max_workers for a in self.asked(pool)), default=0)
-            busy = self._busy(pool)
             slots = self.last_asked[pool].slots
+            # The free slots of each worker, with every job put where it first fits.
+            free = [slots - used for used in self._busy(pool).values()]
+
+            def start(jobs: int, size: int) -> None:
+                for index, room in enumerate(free):
+                    fit = min(jobs, room // size)
+                    free[index] -= fit * size
+                    jobs -= fit
+                each = slots // size
+                jobs = min(jobs, max_workers * each)
+                free.extend(
+                    slots - size * min(each, left) for left in range(jobs, 0, -each)
+                )
+
             running = Counter(
                 lease.throttle for lease in self.leases.values() if lease.throttle
             )
-            wanted = busy.total() + sum(
-                batch.slots
-                for stopped in self.stopped
-                if not stopped.held
-                and (batch := self.placed[stopped.specs[0]].pools.get(pool))
-                and not any(map(self.dag.waits, stopped.specs))
-            )
+            for stopped in self.stopped:
+                batch = self.placed[stopped.specs[0]].pools.get(pool)
+                if (
+                    batch is not None
+                    and not stopped.held
+                    and not any(map(self.dag.waits, stopped.specs))
+                ):
+                    start(1, batch.slots)
             for batch, plans in self.unstarted.get(pool, {}).items():
-                if wanted >= max_workers * slots:
+                if len(free) >= max_workers:
                     break
                 for queue in plans.values():
                     placed = self.placed[next(iter(queue))]
                     jobs = -(-len(queue) // batch.cap)
                     if (throttle := placed.throttle) is not None:
-                        free = throttle.max_running - running[throttle.key]
-                        jobs = max(0, min(jobs, free))
+                        room = throttle.max_running - running[throttle.key]
+                        jobs = max(0, min(jobs, room))
                         running[throttle.key] += jobs
-                    wanted += jobs * batch.slots
-            return min(max(len(busy), -(-wanted // slots)), max_workers)
+                    start(jobs, batch.slots)
+            return min(len(free), max_workers)
 
 
 def _peer(connection: ServerConnection) -> str:
