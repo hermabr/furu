@@ -1054,6 +1054,59 @@ def test_a_spec_that_two_launches_ask_for_is_queued_once_under_the_first() -> No
     assert not manager.dag.nodes and _sent(manager) == []
 
 
+def test_first_script_leaves_with_other_pool() -> None:
+    manager = Manager(url="ws://unused", manager_dir=None)
+    leaf = RunLeaf(value=1)
+    first, _ = _submit(manager, [leaf], backends=[CPU_POOL])
+    _submit(manager, [leaf], backends=[GPU_POOL], plan_path=_plan("e2"))
+    assert _lease(manager, GPU_POOL) is None
+    manager._drop(first)
+    assert _lease(manager, CPU_POOL) is None
+    assert _leased(manager, GPU_POOL).job.plan == _plan("e2")
+
+
+def test_first_script_gives_up_on_what_only_it_found_missing() -> None:
+    manager = Manager(url="ws://unused", manager_dir=None)
+    leaf, found = RunLeaf(value=1), RunLeaf(value=2)
+    first, _ = _submit(manager, [leaf], backends=[CPU_POOL])
+    _submit(manager, [leaf], backends=[GPU_POOL], plan_path=_plan("e2"))
+    failed = JobFailedResult(error="boom")
+    _end(manager, _leased(manager), failed)
+    _, message = _new_run([found], backends=[CPU_POOL])
+    manager._add(first, message)
+    manager._rerun(first, RerunMessage(specs=_ids([leaf]), after=_ids([found])))
+    _end(manager, _leased(manager), failed)
+    manager._gave_up(first, _gave_up([found], "boom"))
+    # The second script still wants the spec that waited, on its own pool.
+    manager._drop(first)
+    assert _lease(manager, CPU_POOL) is None
+    assert _leased(manager, GPU_POOL).specs == _ids([leaf])
+
+
+def test_a_stopped_batch_passes_to_the_scripts_that_still_want_its_specs() -> None:
+    objs = [BatchedRunLeaf(value=value) for value in range(2)]
+
+    def stopped(*wanted: tuple[Sequence[Spec], LocalThreadWorkerBackend]) -> Manager:
+        manager = Manager(url="ws://unused", manager_dir=None)
+        first, _ = _submit(manager, objs, backends=[CPU_POOL])
+        for index, (specs, backend) in enumerate(wanted, start=2):
+            _submit(manager, specs, backends=[backend], plan_path=_plan(f"e{index}"))
+        _end(manager, _leased(manager), JobFailedResult(error="boom"))
+        manager._drop(first)
+        manager.outbox.clear()
+        return manager
+
+    # One script wants all of it: it goes on in its working folder.
+    manager = stopped((objs, GPU_POOL))
+    assert _leased(manager, GPU_POOL).specs == _ids(objs)
+    assert _sent(manager) == []
+    # Neither of two has to wait for a worker of the other.
+    manager = stopped((objs[:1], GPU_POOL), (objs[1:], CPU_POOL))
+    assert manager.demand(CPU_POOL.pool_key) == 1
+    assert _leased(manager, CPU_POOL).specs == _ids(objs[1:])
+    assert _leased(manager, GPU_POOL).specs == _ids(objs[:1])
+
+
 def test_an_attempt_that_did_not_complete_waits_for_its_script_to_say_what_happens() -> (
     None
 ):
@@ -1149,9 +1202,11 @@ def test_each_script_answers_for_its_own_specs_of_a_batch_that_did_not_complete(
         _submit(manager, [obj], plan_path=_plan(f"e{index}"))[0]
         for index, obj in enumerate(objs, start=2)
     ]
+    lease = _leased(manager)
     manager._drop(first)
+    assert _lease(manager) is None
 
-    _end(manager, _leased(manager), JobFailedResult(error="boom"))
+    _end(manager, lease, JobFailedResult(error="boom"))
     assert [script for script, _ in manager.outbox] == others
     manager._rerun(others[0], RerunMessage(specs=_ids(objs[:1])))
     assert _leased(manager).specs == _ids(objs[:1])
