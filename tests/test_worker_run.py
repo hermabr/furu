@@ -9,7 +9,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import SimpleNamespace
-from typing import cast
+from typing import Any, cast
 from uuid import uuid4
 
 import pytest
@@ -83,7 +83,7 @@ def _plan(name: str = "e1") -> Path:
     return get_config().directories.anchored().plans / f"{name}.plan"
 
 
-def _launch() -> Launch:
+def _launch(priority: int = 0) -> Launch:
     return Launch(
         plan=_plan(),
         execution_log=get_config().directories.anchored().executions
@@ -91,6 +91,7 @@ def _launch() -> Launch:
         / "execution.log",
         config=get_config().anchored(),
         code=CodeLocation.here(),
+        priority=priority,
     )
 
 
@@ -129,11 +130,12 @@ def _new_run(
     backends: Sequence[LocalThreadWorkerBackend] = (CPU_POOL, GPU_POOL),
     max_retries_per_object: int | None = None,
     plan_path: Path | None = None,
+    priority: int = 0,
 ) -> tuple[Run, SubmitMessage]:
     """A script's run of ``objs``, and the message that asks the manager for them."""
     run = Run(
         backends={backend.pool_key: backend for backend in backends},
-        launch=_launch(),
+        launch=_launch(priority),
         max_retries_per_object=get_config().max_retries_per_object
         if max_retries_per_object is None
         else max_retries_per_object,
@@ -177,9 +179,12 @@ def _submit(
     backends: Sequence[LocalThreadWorkerBackend] = (CPU_POOL, GPU_POOL),
     max_workers: int = 10,
     plan_path: Path | None = None,
+    priority: int = 0,
 ) -> tuple[_Script, Run]:
     """Send ``objs`` as one more script would, placed by its own Run."""
-    run, message = _new_run(objs, backends=backends, plan_path=plan_path)
+    run, message = _new_run(
+        objs, backends=backends, plan_path=plan_path, priority=priority
+    )
     script = _Script(
         connection=cast(ServerConnection, None),
         pools={key: LocalPool(max_workers=max_workers) for key in run.backends},
@@ -1052,6 +1057,99 @@ def test_a_spec_that_two_launches_ask_for_is_queued_once_under_the_first() -> No
     for lease in running:
         _end(manager, lease)
     assert not manager.dag.nodes and _sent(manager) == []
+
+
+def test_the_highest_priority_goes_first_and_asking_again_lifts_what_is_queued() -> (
+    None
+):
+    leaves = [RunLeaf(value=value) for value in range(4)]
+    parent, seed, urgent = RunParent(child=leaves[3]), CpuOnlyLeaf(value=0), 10
+    other = CpuOnlyLeaf(value=1)
+    manager = Manager(url="ws://unused", manager_dir=None)
+    _submit(manager, [*leaves, parent])
+    _submit(manager, [seed], plan_path=_plan("e2"), priority=-1)
+    _submit(manager, [other], plan_path=_plan("e3"), priority=1)
+    # Last in the queue so far, with the leaf it waits for. Its own pools count.
+    booster, _ = _submit(
+        manager,
+        [parent],
+        backends=[GPU_POOL],
+        plan_path=_plan("e4"),
+        priority=urgent,
+    )
+    _submit(manager, [parent], plan_path=_plan("e5"), priority=-5)  # lowers nothing
+    manager._drop(booster)  # nor does leaving
+
+    order = []
+    while (lease := _lease(manager)) is not None:
+        order += lease.specs
+        _end(manager, lease)
+    assert order == _ids([leaves[3], parent, other, *leaves[:3], seed])
+    assert not manager.dag.nodes
+
+
+def test_a_launch_sends_the_priority_in_its_environment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sent = []
+    submit = Run.submit
+
+    def spy(self: Run, *args: Any) -> SubmitMessage:
+        sent.append(self.launch.priority)
+        return submit(self, *args)
+
+    monkeypatch.setattr(Run, "submit", spy)
+    furu.build(RunLeaf(value=1), on=[LocalThreadWorkerBackend()])
+    monkeypatch.setenv("FURU_PRIORITY", "-3")
+    furu.build(RunLeaf(value=2), on=[LocalThreadWorkerBackend()])
+    assert sent == [0, -3]
+
+
+@pytest.mark.parametrize("lifted", ["before", "after"])
+def test_what_a_create_finds_missing_is_as_urgent_as_its_spec(lifted: str) -> None:
+    lazy, found = RunLazyParent(value=2), RunLeaf(value=2)
+    manager = Manager(url="ws://unused", manager_dir=None)
+    script, run = _submit(manager, [lazy])
+    lease = _leased(manager)
+    _submit(manager, [RunLeaf(value=0), found], plan_path=_plan("e2"))
+    if lifted == "before":
+        _submit(manager, [lazy], plan_path=_plan("e3"), priority=1)
+    _end(manager, lease, _blocked(found))
+    _answer(manager, script, run)
+    if lifted == "after":
+        _submit(manager, [lazy], plan_path=_plan("e3"), priority=1)
+
+    for spec in (found, lazy, RunLeaf(value=0)):
+        lease = _leased(manager)
+        assert lease.specs == [spec.object_id]
+        _end(manager, lease)
+
+
+def test_lifting_one_spec_of_a_stopped_batch_lifts_the_batch_whole() -> None:
+    manager, ids = _stopped_sweep(30)
+    one = [SweepLeaf(value=3)]
+    _submit(manager, one, backends=[LARGE], plan_path=_plan("e2"), priority=1)
+
+    assert _leased(manager, LARGE).specs == ids[:5]
+    assert _sent(manager) == []  # it continues in its folder
+
+
+def test_a_lifted_spec_leads_what_a_smaller_worker_takes_of_its_stopped_batch() -> None:
+    manager, ids = _stopped_sweep(30)
+    one = [SweepLeaf(value=3)]
+    _submit(manager, one, backends=[TINY], plan_path=_plan("e2"), priority=1)
+
+    assert _leased(manager, TINY).specs[0] == ids[2]
+
+
+def test_lifted_specs_lead_a_batch_that_lower_ones_fill() -> None:
+    specs = [SweepLeaf(value=value) for value in range(9)]
+    manager = Manager(url="ws://unused", manager_dir=None)
+    _submit(manager, specs, backends=[SMALL])
+    lifted = [specs[8], specs[6]]
+    _submit(manager, lifted, backends=[SMALL], plan_path=_plan("e2"), priority=1)
+
+    assert _leased(manager, SMALL).specs == _ids([*lifted, *specs[:3]])
 
 
 def test_an_attempt_that_did_not_complete_waits_for_its_script_to_say_what_happens() -> (

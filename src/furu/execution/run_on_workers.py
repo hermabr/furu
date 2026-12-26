@@ -94,6 +94,7 @@ def run_on_workers(objs: Sequence[Spec], backends: Sequence[WorkerBackend]) -> N
                     config=get_config().anchored(),
                     code=code,
                     asked=asked,
+                    priority=int(os.environ.get("FURU_PRIORITY", "0")),
                 ),
             )
             # Placed before the plan is written: a launch that no pool can
