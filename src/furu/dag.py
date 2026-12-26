@@ -18,8 +18,10 @@ class _Node:
     key: str
     # A value that holds specs has nothing to run: it is finished when they are.
     runs: bool
-    # How many unfinished nodes it waits for.
-    waits: int = 0
+    # The highest that it, or anything that waits for it, was asked for with.
+    priority: int
+    # The unfinished nodes it waits for.
+    waits: dict[str, None] = field(default_factory=dict)
 
 
 @dataclass(slots=True)
@@ -38,7 +40,10 @@ class Dag:
     ready: dict[str, None] = field(default_factory=dict)
 
     def add(
-        self, holds: Mapping[str, Iterable[str]], values: Collection[str] = ()
+        self,
+        holds: Mapping[str, Iterable[str]],
+        values: Collection[str] = (),
+        priority: int = 0,
     ) -> None:
         """Add each key of ``holds`` that is not a node yet.
 
@@ -47,7 +52,7 @@ class Dag:
         are the keys that have nothing to run themselves.
         """
         new = [
-            self.nodes.setdefault(key, _Node(key, key not in values))
+            self.nodes.setdefault(key, _Node(key, key not in values, priority))
             for key in holds
             if key not in self.nodes
         ]
@@ -59,7 +64,7 @@ class Dag:
             self._settle(node)
 
     def waits(self, key: str) -> bool:
-        return self.nodes[key].waits > 0
+        return bool(self.nodes[key].waits)
 
     def block(self, key: str, on: Iterable[str]) -> None:
         """The spec ``key`` ran and found ``on`` missing: ready once those finish."""
@@ -80,7 +85,7 @@ class Dag:
         del self.nodes[key]
         self.ready.pop(key, None)
         for node in self.dependents.pop(key, ()):
-            node.waits -= 1
+            node.waits.pop(key, None)
             self._settle(node)
 
     def waiting_for(self, keys: Iterable[str]) -> list[str]:
@@ -97,8 +102,23 @@ class Dag:
                         found.append(node.key)
         return found
 
+    def lift(self, keys: Iterable[str], priority: int) -> list[str]:
+        """Give ``keys``, and all they wait for, at least ``priority``.
+
+        Returns the ones that had less.
+        """
+        lifted = []
+        pending = list(keys)
+        for key in pending:  # grows on the way
+            node = self.nodes.get(key)
+            if node is not None and node.priority < priority:
+                node.priority = priority
+                lifted.append(key)
+                pending += node.waits
+        return lifted
+
     def _wait(self, node: _Node, held: str) -> None:
-        node.waits += 1
+        node.waits[held] = None
         self.dependents.setdefault(held, []).append(node)
 
     def _settle(self, node: _Node) -> None:

@@ -51,6 +51,8 @@ class Launch(_Message):
     # The stored names of the classes the launch asked about. A spec of
     # another class that a create() builds is checked where it is built.
     asked: frozenset[str] = frozenset()
+    # FURU_PRIORITY: of the jobs that wait for a worker, the highest goes first.
+    priority: int = 0
 
 
 class Job(Launch):

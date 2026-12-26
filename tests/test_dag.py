@@ -94,6 +94,7 @@ def test_a_value_that_holds_specs_has_nothing_to_run_and_ends_with_them() -> Non
 
     dag.complete("x")
     assert dag.waits("a") and dag.waiting_for(["y"]) == ["a", "b"]
+    assert dag.lift(["b"], 1) == ["b", "shared", "y"] and dag.lift(["b"], 1) == []
     dag.complete("y")
     assert list(dag.ready) == ["a", "b"] and "shared" not in dag.nodes
 
