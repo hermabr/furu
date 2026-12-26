@@ -19,12 +19,11 @@ import json
 import math
 import os
 import subprocess
-import sys
 import threading
 import time
 import traceback
 from collections import Counter, OrderedDict
-from collections.abc import Callable, Generator, Iterator
+from collections.abc import Generator, Iterator
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from itertools import chain, islice
@@ -715,14 +714,8 @@ class Manager:
         with self.lock:
             now = time.monotonic()
             due = []
-            for stopped in self.stopped:
-                placed = self.placed[stopped.specs[0]]
-                if (
-                    not stopped.held
-                    and now >= stopped.look_at
-                    and pool in placed.pools
-                    and not any(map(self.dag.waits, stopped.specs))
-                ):
+            for stopped in self._startable(pool):
+                if now >= stopped.look_at:
                     stopped.look_at = now + _HELD_CHECK_INTERVAL_S
                     due.append(stopped)
         if not due:
@@ -756,7 +749,6 @@ class Manager:
         Unstarted specs go first, in the order they became ready. A stopped
         batch leads a job only when no unstarted spec can.
         """
-        running = self._running()
         # Workers of an earlier manager can come on top of those this one started.
         busy = sum(lease.pool == pool for lease in self.leases.values())
         asked = self.asked(pool)
@@ -764,23 +756,13 @@ class Manager:
             isinstance(a, SlurmPool) and busy >= a.max_workers for a in asked
         ):
             return None
-        stopped = self._startable(lambda spec: pool in self.placed[spec].pools)
-        leads = chain(
-            ((lead, queue, 1) for lead, queue in self._queues(pool)),
-            ((self.placed[s.specs[0]], (), len(s.specs)) for s in stopped),
-        )
-        for lead, queue, least in leads:
-            throttle = lead.throttle
-            if (room := _room(throttle, running, least)) > 0:
-                break
-        else:
-            return None
-        cap = min(lead.pools[pool].cap, room)
-        specs = self._fill(list(islice(queue, cap)), pool, lead, cap)
-        lease = self.leases[connection] = _Lease(
-            specs, self._job(specs), pool, throttle, time.monotonic()
-        )
-        return lease
+        for lead, cap, _ in self._starts(pool):
+            specs = self._fill(pool, lead, cap)
+            lease = self.leases[connection] = _Lease(
+                specs, self._job(specs), pool, lead.throttle, time.monotonic()
+            )
+            return lease
+        return None
 
     def _idle_left(self, connection: ServerConnection, pool: str) -> float:
         """How many seconds an idle worker of ``pool`` still waits for a job.
@@ -823,57 +805,71 @@ class Manager:
             **dict(placed.plan.launch),
         )
 
-    def _queues(self, pool: str) -> Iterator[tuple[_Placed, OrderedDict[str, None]]]:
-        """The unstarted specs ``pool`` can run, a queue for each way they run."""
-        for plans in self.unstarted.get(pool, {}).values():
-            for queue in plans.values():
-                yield self.placed[next(iter(queue))], queue
+    def _starts(
+        self, pool: str, *, soon: bool = False
+    ) -> Iterator[tuple[_Placed, int, int]]:
+        """What ``pool`` can start, in order: how it runs, a job's cap, how many specs.
 
-    def _running(self, ahead: float = 0.0) -> Counter[str]:
-        """How many specs, of all scripts, count as running under each throttle.
-
-        Not the ended ones that stop counting within ``ahead`` seconds.
+        A stopped batch waits until its throttle has room for all of it, as one
+        that is cut starts over, unless its throttle never has that much. With
+        ``soon``, also what a worker started now could be in time for: slots
+        about to open, and stopped batches whose working folder is not free yet.
         """
         now = time.monotonic()
         self.cooling = [(name, until) for name, until in self.cooling if until > now]
-        return Counter(
-            [name for name, until in self.cooling if until > now + ahead]
-            + [
-                lease.throttle.name
-                for lease in self.leases.values()
-                if lease.throttle
-                for _ in lease.specs
-            ]
+        ahead = _SLOT_WAIT_S if soon else 0.0
+        running = Counter(name for name, until in self.cooling if until > now + ahead)
+        for lease in self.leases.values():
+            if lease.throttle is not None:
+                running[lease.throttle.name] += len(lease.specs)
+        waiting = chain(
+            (
+                (next(iter(queue)), len(queue), 1)
+                for plans in self.unstarted.get(pool, {}).values()
+                for queue in plans.values()
+            ),
+            (
+                (stopped.specs[0], len(stopped.specs), len(stopped.specs))
+                for stopped in self._startable(pool)
+                if soon or stopped.why is None
+            ),
         )
+        for first, count, least in waiting:
+            placed = self.placed[first]
+            cap = placed.pools[pool].cap
+            if (throttle := placed.throttle) is not None:
+                room = throttle.max_running - running[throttle.name]
+                if room < min(least, throttle.max_running):
+                    continue
+                cap, count = min(cap, room), min(count, room)
+                running[throttle.name] += count
+            yield placed, cap, count
 
-    def _startable(self, wanted: Callable[[str], bool]) -> Iterator[_Stopped]:
-        """The stopped batches that can go out now, oldest first.
+    def _startable(self, pool: str) -> Iterator[_Stopped]:
+        """The stopped batches that only wait for a worker of ``pool``, oldest first.
 
-        ``wanted`` says whether the caller has a use for a batch, given its
-        first spec. A batch whose working folder was not free to take when it
-        was last looked at waits: its worker is alive, or nothing says that it
-        is dead.
+        One whose ``why`` is not None can not go out yet: its working folder was
+        not looked at, or was not free to take.
         """
-        for stopped in list(self.stopped):
+        for stopped in self.stopped:
             if (
-                stopped.why is None
-                and not stopped.held
+                not stopped.held
+                and pool in self.placed[stopped.specs[0]].pools
                 and not any(map(self.dag.waits, stopped.specs))
-                and wanted(stopped.specs[0])
             ):
                 yield stopped
 
-    def _fill(
-        self, specs: list[str], pool: str, placed: _Placed, cap: int
-    ) -> list[str]:
-        """Make ``specs``, unstarted, the job of a worker of ``pool``, filled from stopped batches.
+    def _fill(self, pool: str, placed: _Placed, cap: int) -> list[str]:
+        """Take up to ``cap`` specs that run as ``placed`` does, for a worker of ``pool``.
 
-        Those that fit whole go in first, then as much of the oldest as there
+        Unstarted ones go first, then stopped batches. Those that fit whole go in first, then as much of the oldest as there
         is room for. The rest of a batch that was cut are unstarted specs
         again. A stopped batch that is not the whole job starts over in a new
         working folder, and its script is told where the old one is.
         """
         listed, batch = placed.plan, placed.pools[pool]
+        queues = self.unstarted.get(pool, {}).get(batch.batch, {})
+        specs = list(islice(queues.get(listed, ()), cap))
 
         def joins(spec: str) -> bool:
             other = self.placed[spec]
@@ -883,7 +879,11 @@ class Manager:
             self._unqueue(spec)
         used: list[_Stopped] = []
         if len(specs) < cap:
-            startable = list(self._startable(joins))
+            startable = [
+                stopped
+                for stopped in self._startable(pool)
+                if stopped.why is None and joins(stopped.specs[0])
+            ]
             for stopped in startable:
                 if len(specs) + len(stopped.specs) <= cap and all(
                     map(joins, stopped.specs)
@@ -946,37 +946,11 @@ class Manager:
         with self.lock:
             max_workers = max((a.max_workers for a in self.asked(pool)), default=0)
             workers = sum(lease.pool == pool for lease in self.leases.values())
-            running = self._running(ahead=_SLOT_WAIT_S)
-            waiting = chain(
-                ((placed, len(queue), 1) for placed, queue in self._queues(pool)),
-                (
-                    (placed, len(stopped.specs), len(stopped.specs))
-                    for stopped in self.stopped
-                    if not stopped.held
-                    and pool in (placed := self.placed[stopped.specs[0]]).pools
-                    and not any(map(self.dag.waits, stopped.specs))
-                ),
-            )
-            for placed, specs, least in waiting:
+            for _, cap, count in self._starts(pool, soon=True):
                 if workers >= max_workers:
                     break
-                specs = min(specs, _room(placed.throttle, running, least))
-                if placed.throttle is not None:
-                    running[placed.throttle.name] += specs
-                workers += -(-specs // placed.pools[pool].cap)
+                workers += -(-count // cap)
             return min(workers, max_workers)
-
-
-def _room(throttle: Throttle | None, running: Counter[str], least: int) -> int:
-    """How many more specs ``throttle`` lets start, or 0 if fewer than ``least``.
-
-    A stopped batch waits for room for all of it, as one that is cut starts
-    over, unless its throttle never has that much.
-    """
-    if throttle is None:
-        return sys.maxsize
-    room = throttle.max_running - running[throttle.name]
-    return room if room >= min(least, throttle.max_running) else 0
 
 
 def _peer(connection: ServerConnection) -> str:
