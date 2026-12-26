@@ -24,7 +24,7 @@ import furu
 import furu.dag as dag_module
 import furu.execution.manager as manager_module
 import furu.worker.loop as loop_module
-from furu import Spec, Throttle, Worker, plan, slurm
+from furu import Metadata, Spec, Throttle, Worker, plan, slurm
 from furu.config import get_config
 from furu.core import attempt_parent
 from furu.dag import Dag
@@ -57,7 +57,6 @@ from furu.worker.messages import (
     JobCompletedResult,
     JobFailedResult,
     JobResult,
-    JobThrottle,
     Launch,
     LocalPool,
     Pool,
@@ -313,9 +312,12 @@ class RunLeaf(Spec):
 class Ranked(Spec):
     priority: int
     of: RunLeaf | None = None
+    limit: int | None = None
 
     def metadata(self) -> furu.Metadata:
-        return furu.Metadata(priority=self.priority)
+        limit = self.limit
+        throttle = Throttle(name="ranked", max_running=limit) if limit else None
+        return furu.Metadata(priority=self.priority, throttle=throttle)
 
     def create(self) -> int:
         return self.priority
@@ -349,7 +351,25 @@ class GatedRunLeaf(Spec):
 
 class LimitedRunLeaf(Spec):
     value: int
-    throttle = Throttle(max_running=2)
+    provider: str = "api"
+
+    def metadata(self) -> Metadata:
+        return Metadata(throttle=Throttle(name=self.provider, max_running=2))
+
+    def create(self) -> int:
+        return self.value
+
+
+class PacedRunLeaf(Spec):
+    """Two of these start in any ``seconds``, with the slots LimitedRunLeaf takes."""
+
+    value: int
+    seconds: float = 0.4
+
+    def metadata(self) -> Metadata:
+        return Metadata(
+            throttle=Throttle(name="api", max_running=2, min_seconds=self.seconds)
+        )
 
     def create(self) -> int:
         return self.value
@@ -446,7 +466,10 @@ class PerGpuBatchedLeaf(furu.Spec):
 
 class ThrottledBatchedRunLeaf(furu.Spec):
     value: int
-    throttle = Throttle(max_running=2)
+    limit: int = 6
+
+    def metadata(self) -> Metadata:
+        return Metadata(throttle=Throttle(name="batches", max_running=self.limit))
 
     def batch_key(self, worker: furu.Worker) -> tuple[None, int]:
         return (None, 3)
@@ -590,8 +613,8 @@ def test_a_submit_holds_each_line_once_and_what_each_group_shares() -> None:
     assert len(groups) == len(submit.groups) == 5
     assert list(groups[sharing[0]._class_dir].specs) == _ids(sharing)
     alone = groups[limited._class_dir]
-    assert alone.pools == {cpu: Batch(batch=limited._stored_name, cap=1)}
-    assert alone.throttle == JobThrottle(key=limited._stored_name, max_running=2)
+    assert alone.pools[cpu].cap == 1
+    assert alone.throttle == Throttle(name="api", max_running=2)
     together = groups[batched[0]._class_dir]
     assert list(together.specs) == _ids(batched)
     assert together.pools[cpu].cap == 10 and together.throttle is None
@@ -932,6 +955,68 @@ def test_throttle_limits_leases_and_demand() -> None:
     assert _leased(manager).specs == [limited[2].object_id]
 
 
+def test_a_stopped_batch_asks_for_no_worker_while_its_throttle_is_full() -> None:
+    leaves = [LimitedRunLeaf(value=value) for value in range(3)]
+    manager = _manager(leaves)
+
+    failed = _leased(manager)
+    _leased(manager)
+    _end(manager, failed, JobFailedResult(error="boom"))
+    _leased(manager)
+    manager._rerun(manager.scripts[0], RerunMessage(specs=failed.specs))
+
+    assert manager.demand(CPU_POOL.pool_key) == 2
+
+
+def test_a_throttle_is_shared_by_name_across_specs_and_scripts() -> None:
+    manager = _manager([LimitedRunLeaf(value=1)])
+    paced = PacedRunLeaf(value=1)
+    _submit(manager, [paced, LimitedRunLeaf(value=2)], plan_path=_plan("other"))
+
+    first = _leased(manager)
+    assert {*first.specs, *_leased(manager).specs} == set(
+        _ids([LimitedRunLeaf(value=1), paced])
+    )
+    assert _lease(manager) is None
+    _end(manager, first)
+    assert _leased(manager).specs == [LimitedRunLeaf(value=2).object_id]
+
+
+def test_a_full_throttle_does_not_hold_up_other_specs_of_the_class() -> None:
+    full = [LimitedRunLeaf(value=value) for value in range(3)]
+    other = LimitedRunLeaf(value=0, provider="other")
+    manager = _manager([*full, other])
+
+    leased = [_leased(manager).specs[0] for _ in range(3)]
+    assert leased == _ids([*full[:2], other])
+
+
+def test_a_short_job_counts_as_running_for_min_seconds(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = [100.0]
+    monkeypatch.setattr(
+        manager_module, "time", SimpleNamespace(monotonic=lambda: now[0])
+    )
+    manager = _manager([PacedRunLeaf(value=value, seconds=3600) for value in range(6)])
+
+    short, long = _leased(manager), _leased(manager)
+    _end(manager, short, JobFailedResult(error="boom"))  # a failed start counts
+    assert _lease(manager) is None
+    # A worker started now would only wait for the slot to open.
+    assert manager.demand(CPU_POOL.pool_key) == 1
+    now[0] += 3550
+    assert _lease(manager) is None
+    # The slot opens before a worker started now would leave.
+    assert manager.demand(CPU_POOL.pool_key) == 2
+    now[0] += 50
+    assert _lease(manager) is not None
+    assert _lease(manager) is None
+    # The other one held its slot past min_seconds: it is free at once.
+    _end(manager, long)
+    assert _lease(manager) is not None
+
+
 def test_specs_with_one_batch_key_are_one_job_up_to_the_cap() -> None:
     first_x = BatchedRunLeaf(value=1, group="x", cap=2)
     only_y = BatchedRunLeaf(value=2, group="y", cap=2)
@@ -990,11 +1075,49 @@ def test_a_batch_holds_specs_from_one_plan_and_a_throttle_counts_batches(
     ]
     assert len(reasons) == 3 and all("smaller batch" in reason for reason in reasons)
     assert caplog.messages == reasons
-    # The throttle counts the two running batches across all scripts.
-    assert manager.demand(CPU_POOL.pool_key) == 2
-    assert _lease(manager) is None
-    _end(manager, first)
+    # Four of six run, across all scripts.
+    assert manager.demand(CPU_POOL.pool_key) == 3
     assert len(_leased(manager).specs) == 1
+
+
+def test_a_throttle_counts_specs_and_a_batch_takes_the_room_it_leaves() -> None:
+    manager = _manager([ThrottledBatchedRunLeaf(value=v, limit=7) for v in range(11)])
+    assert manager.demand(CPU_POOL.pool_key) == 3
+    leases = [_leased(manager) for _ in range(3)]
+    assert [len(lease.specs) for lease in leases] == [3, 3, 1]
+    assert _lease(manager) is None
+    assert manager.demand(CPU_POOL.pool_key) == 3
+    _end(manager, leases[0])
+    assert len(_leased(manager).specs) == 3
+
+    # One limited to less than a batch still runs.
+    small = _manager([ThrottledBatchedRunLeaf(value=v, limit=2) for v in range(3)])
+    assert len(_leased(small).specs) == 2
+
+
+def test_a_stopped_batch_is_not_cut_to_the_room_its_throttle_leaves() -> None:
+    manager = _manager([ThrottledBatchedRunLeaf(value=v, limit=4) for v in range(4)])
+    stopped = [_leased(manager), _leased(manager)]
+    big, one = [lease.specs for lease in stopped]
+    assert [len(big), len(one)] == [3, 1]
+    for lease in stopped:
+        _end(manager, lease, JobFailedResult(error="boom"))
+    _submit(
+        manager,
+        [LimitedRunLeaf(value=value, provider="batches") for value in range(2)],
+        plan_path=_plan("other"),
+    )
+    others = [_leased(manager), _leased(manager)]
+    manager._rerun(manager.scripts[0], RerunMessage(specs=[*big, *one]))
+
+    # There is room for two: the one goes alone, and the three wait.
+    assert manager.demand(CPU_POOL.pool_key) == 3
+    last = _leased(manager)
+    assert last.specs == one
+    assert _lease(manager) is None
+    for lease in (*others, last):
+        _end(manager, lease)
+    assert _leased(manager).specs == big
 
 
 def test_a_spec_goes_to_the_pools_that_can_run_it() -> None:
@@ -1141,10 +1264,39 @@ def test_a_stopped_batch_that_is_cut_gives_its_highest_priority_first() -> None:
         _end(manager, lease)
 
 
-def test_a_pool_that_never_asks_does_not_keep_what_others_ran() -> None:
-    manager = _manager([SweepLeaf(value=0)], backends=[SMALL, LARGE])
-    _end(manager, _leased(manager, SMALL))
-    assert not manager.leads
+def test_a_pool_is_sized_for_what_starts_by_priority_and_its_order_stays() -> None:
+    high = [Ranked(priority=p, limit=2) for p in (10, 9, 8)]
+    wider = Ranked(priority=5, limit=3)
+    unthrottled = Ranked(priority=1)
+    manager = _manager([unthrottled, wider, *high])
+
+    # Two of ``high``, ``wider`` in the third slot, and ``unthrottled``.
+    assert manager.demand(CPU_POOL.pool_key) == 4
+    leases = [_leased(manager) for _ in range(4)]
+    assert [lease.specs[0] for lease in leases] == _ids(
+        [high[0], high[1], wider, unthrottled]
+    )
+    assert _lease(manager) is None
+    _end(manager, leases[0])
+    assert _lease(manager) is None  # one of ``high`` and ``wider`` still run
+    _end(manager, leases[1])
+    assert _leased(manager).specs == [high[2].object_id]
+
+
+def test_a_spec_handed_to_another_script_gets_its_spec_priority() -> None:
+    low, other = RunLeaf(value=1), Ranked(priority=5)
+    manager = Manager(url="ws://unused", manager_dir=None)
+    first, _ = _submit(manager, [low, other])
+    # The code of the second launch gives it a higher one.
+    _, message = _new_run([low], plan_path=_plan("e2"))
+    message.groups[0].specs[low.object_id] = 10
+    second = _Script(cast(ServerConnection, None), pools=message.pools)
+    manager.scripts.append(second)
+    manager._add(second, message)
+
+    manager._drop(first)
+    _submit(manager, [other], plan_path=_plan("e3"))
+    assert _leased(manager).specs == [low.object_id]
 
 
 def test_a_launch_sends_its_priority(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1714,6 +1866,31 @@ def test_job_round_trip_from_script_through_manager_to_worker() -> None:
 
         worker.send(JobCompletedResult().model_dump_json())
         assert _received(script) == _result([leaf], JobCompletedResult())
+
+
+def test_an_idle_worker_gets_a_paced_job_as_soon_as_a_slot_opens(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(SlurmWorkers, "_tick", lambda _: None)  # starts no workers
+    pool = SlurmWorkerBackend(
+        max_workers=1, resources=SlurmResources(cpus_per_worker=1)
+    ).pool()
+    leaves = [PacedRunLeaf(value=value) for value in range(3)]
+    with (
+        Manager.serve(
+            listen_host="127.0.0.1", connect_host="127.0.0.1", manager_dir=tmp_path
+        ) as manager,
+        _submit_over(manager, *leaves, pool=pool),
+        _connect_worker(manager.url) as worker,
+    ):
+        began = time.monotonic()
+        for _ in range(2):
+            Job.model_validate_json(worker.recv(timeout=5))
+            worker.send(JobCompletedResult().model_dump_json())
+        Job.model_validate_json(worker.recv(timeout=5))
+
+        # Not at the next check that the worker is still there, 5 s on.
+        assert 0.35 < time.monotonic() - began < 3
 
 
 def test_worker_disconnect_fails_its_job_for_the_script() -> None:

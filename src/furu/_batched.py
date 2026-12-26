@@ -33,7 +33,8 @@ def batch_of(
     The name is the class, the batch key written as a field is in a plan
     line, and the cap, so two launches give the same batch the same name. A
     key that a field could not hold is refused. A spec without
-    ``@furu.batched`` runs alone: a batch of one.
+    ``@furu.batched`` runs alone: a batch of one, named for its throttle too,
+    so that specs with a full one do not hold up the rest of the class.
 
     A batch is one create() call in one process that publishes one folder,
     so two specs with one batch key and different Metadata stop the launch.
@@ -41,7 +42,7 @@ def batch_of(
     """
     hook = getattr(type(obj), "_furu_create_hook", None)
     if not isinstance(hook, _BatchedHook):
-        return obj._stored_name, 1
+        return f"{obj._stored_name}:{obj._metadata.throttle}", 1
     key, cap = hook.batch_fn(obj, worker)
     if type(cap) is not int or cap < 1:
         raise TypeError(
