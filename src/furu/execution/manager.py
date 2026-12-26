@@ -19,6 +19,7 @@ import json
 import math
 import os
 import subprocess
+import sys
 import threading
 import time
 import traceback
@@ -625,7 +626,8 @@ class Manager:
         answers for some, held until it says whether they run again.
         """
         if (throttle := lease.throttle) is not None:
-            self.cooling.append((throttle.name, lease.started + throttle.min_seconds))
+            until = lease.started + throttle.min_seconds
+            self.cooling += [(throttle.name, until)] * len(lease.specs)
         theirs = []
         for spec in lease.specs:
             if spec in self.placed:
@@ -740,15 +742,17 @@ class Manager:
             return None
         stopped = self._startable(lambda spec: pool in self.placed[spec].pools)
         leads = chain(
-            self._queues(pool), ((self.placed[s.specs[0]], ()) for s in stopped)
+            ((lead, queue, 1) for lead, queue in self._queues(pool)),
+            ((self.placed[s.specs[0]], (), len(s.specs)) for s in stopped),
         )
-        for lead, queue in leads:
+        for lead, queue, least in leads:
             throttle = lead.throttle
-            if throttle is None or running[throttle.name] < throttle.max_running:
+            if (room := _room(throttle, running, least)) > 0:
                 break
         else:
             return None
-        specs = self._fill(list(islice(queue, lead.pools[pool].cap)), pool, lead)
+        cap = min(lead.pools[pool].cap, room)
+        specs = self._fill(list(islice(queue, cap)), pool, lead, cap)
         lease = self.leases[connection] = _Lease(
             specs, self._job(specs), pool, throttle, time.monotonic()
         )
@@ -802,7 +806,7 @@ class Manager:
                 yield self.placed[next(iter(queue))], queue
 
     def _running(self, ahead: float = 0.0) -> Counter[str]:
-        """How many jobs, of all scripts, count as running under each throttle.
+        """How many specs, of all scripts, count as running under each throttle.
 
         Not the ended ones that stop counting within ``ahead`` seconds.
         """
@@ -810,7 +814,12 @@ class Manager:
         self.cooling = [(name, until) for name, until in self.cooling if until > now]
         return Counter(
             [name for name, until in self.cooling if until > now + ahead]
-            + [lease.throttle.name for lease in self.leases.values() if lease.throttle]
+            + [
+                lease.throttle.name
+                for lease in self.leases.values()
+                if lease.throttle
+                for _ in lease.specs
+            ]
         )
 
     def _startable(self, wanted: Callable[[str], bool]) -> Iterator[_Stopped]:
@@ -830,7 +839,9 @@ class Manager:
             ):
                 yield stopped
 
-    def _fill(self, specs: list[str], pool: str, placed: _Placed) -> list[str]:
+    def _fill(
+        self, specs: list[str], pool: str, placed: _Placed, cap: int
+    ) -> list[str]:
         """Make ``specs``, unstarted, the job of a worker of ``pool``, filled from stopped batches.
 
         Those that fit whole go in first, then as much of the oldest as there
@@ -847,17 +858,20 @@ class Manager:
         for spec in specs:
             self._unqueue(spec)
         used: list[_Stopped] = []
-        if len(specs) < batch.cap:
+        if len(specs) < cap:
             startable = list(self._startable(joins))
             for stopped in startable:
-                if len(specs) + len(stopped.specs) <= batch.cap and all(
+                if len(specs) + len(stopped.specs) <= cap and all(
                     map(joins, stopped.specs)
                 ):
                     specs += stopped.specs
                     used.append(stopped)
             for stopped in startable:
-                if len(specs) < batch.cap and stopped not in used:
-                    room = batch.cap - len(specs)
+                # Room that a throttle leaves is not worth cutting one for.
+                if (cap == batch.cap or not specs) and (
+                    len(specs) < cap and stopped not in used
+                ):
+                    room = cap - len(specs)
                     specs += [spec for spec in stopped.specs if joins(spec)][:room]
                     used.append(stopped)
         taken = set(specs)
@@ -881,14 +895,14 @@ class Manager:
                 )
                 logger.warning("%s", reason)
                 self.outbox.append((script, WarningMessage(reason=reason)))
-        if len(specs) < batch.cap:
+        if len(specs) < cap:
             for other in self.unstarted.get(pool, {}).get(batch.batch, {}):
                 plans = frozenset({listed.launch.plan, other.launch.plan})
                 if other is not listed and (placed.class_dir, plans) not in self.warned:
                     self.warned.add((placed.class_dir, plans))
                     reason = (
                         f"{label} is a smaller batch than its worker can take "
-                        f"({batch.cap}), while unstarted specs with the same batch "
+                        f"({cap}), while unstarted specs with the same batch "
                         "key wait: a batch holds specs from one plan, and those "
                         f"are listed in {other.launch.plan}, not "
                         f"{listed.launch.plan}"
@@ -909,27 +923,35 @@ class Manager:
             workers = sum(lease.pool == pool for lease in self.leases.values())
             running = self._running(ahead=_SLOT_WAIT_S)
             waiting = chain(
+                ((placed, len(queue), 1) for placed, queue in self._queues(pool)),
                 (
-                    (placed, -(-len(queue) // placed.pools[pool].cap))
-                    for placed, queue in self._queues(pool)
-                ),
-                (
-                    (placed, 1)
+                    (placed, len(stopped.specs), len(stopped.specs))
                     for stopped in self.stopped
                     if not stopped.held
                     and pool in (placed := self.placed[stopped.specs[0]]).pools
                     and not any(map(self.dag.waits, stopped.specs))
                 ),
             )
-            for placed, jobs in waiting:
+            for placed, specs, least in waiting:
                 if workers >= max_workers:
                     break
-                if (throttle := placed.throttle) is not None:
-                    free = throttle.max_running - running[throttle.name]
-                    jobs = max(0, min(jobs, free))
-                    running[throttle.name] += jobs
-                workers += jobs
+                specs = min(specs, _room(placed.throttle, running, least))
+                if placed.throttle is not None:
+                    running[placed.throttle.name] += specs
+                workers += -(-specs // placed.pools[pool].cap)
             return min(workers, max_workers)
+
+
+def _room(throttle: Throttle | None, running: Counter[str], least: int) -> int:
+    """How many more specs ``throttle`` lets start, or 0 if fewer than ``least``.
+
+    A stopped batch waits for room for all of it, as one that is cut starts
+    over, unless its throttle never has that much.
+    """
+    if throttle is None:
+        return sys.maxsize
+    room = throttle.max_running - running[throttle.name]
+    return room if room >= min(least, throttle.max_running) else 0
 
 
 def _peer(connection: ServerConnection) -> str:

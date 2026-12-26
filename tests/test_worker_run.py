@@ -447,9 +447,10 @@ class PerGpuBatchedLeaf(furu.Spec):
 
 class ThrottledBatchedRunLeaf(furu.Spec):
     value: int
+    limit: int = 6
 
     def metadata(self) -> Metadata:
-        return Metadata(throttle=Throttle(name="batches", max_running=2))
+        return Metadata(throttle=Throttle(name="batches", max_running=self.limit))
 
     def batch_key(self, worker: furu.Worker) -> tuple[None, int]:
         return (None, 3)
@@ -1052,11 +1053,49 @@ def test_a_batch_holds_specs_from_one_plan_and_a_throttle_counts_batches(
     ]
     assert len(reasons) == 3 and all("smaller batch" in reason for reason in reasons)
     assert caplog.messages == reasons
-    # The throttle counts the two running batches across all scripts.
-    assert manager.demand(CPU_POOL.pool_key) == 2
-    assert _lease(manager) is None
-    _end(manager, first)
+    # Four of six run, across all scripts.
+    assert manager.demand(CPU_POOL.pool_key) == 3
     assert len(_leased(manager).specs) == 1
+
+
+def test_a_throttle_counts_specs_and_a_batch_takes_the_room_it_leaves() -> None:
+    manager = _manager([ThrottledBatchedRunLeaf(value=v, limit=7) for v in range(11)])
+    assert manager.demand(CPU_POOL.pool_key) == 3
+    leases = [_leased(manager) for _ in range(3)]
+    assert [len(lease.specs) for lease in leases] == [3, 3, 1]
+    assert _lease(manager) is None
+    assert manager.demand(CPU_POOL.pool_key) == 3
+    _end(manager, leases[0])
+    assert len(_leased(manager).specs) == 3
+
+    # One limited to less than a batch still runs.
+    small = _manager([ThrottledBatchedRunLeaf(value=v, limit=2) for v in range(3)])
+    assert len(_leased(small).specs) == 2
+
+
+def test_a_stopped_batch_is_not_cut_to_the_room_its_throttle_leaves() -> None:
+    manager = _manager([ThrottledBatchedRunLeaf(value=v, limit=4) for v in range(4)])
+    stopped = [_leased(manager), _leased(manager)]
+    big, one = [lease.specs for lease in stopped]
+    assert [len(big), len(one)] == [3, 1]
+    for lease in stopped:
+        _end(manager, lease, JobFailedResult(error="boom"))
+    _submit(
+        manager,
+        [LimitedRunLeaf(value=value, provider="batches") for value in range(2)],
+        plan_path=_plan("other"),
+    )
+    others = [_leased(manager), _leased(manager)]
+    manager._rerun(manager.scripts[0], RerunMessage(specs=[*big, *one]))
+
+    # There is room for two: the one goes alone, and the three wait.
+    assert manager.demand(CPU_POOL.pool_key) == 3
+    last = _leased(manager)
+    assert last.specs == one
+    assert _lease(manager) is None
+    for lease in (*others, last):
+        _end(manager, lease)
+    assert _leased(manager).specs == big
 
 
 def test_a_spec_goes_to_the_pools_that_can_run_it() -> None:

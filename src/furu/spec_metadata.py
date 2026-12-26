@@ -11,13 +11,13 @@ type Reuse = Literal["never", "same_environment", "same_environment_same_spec"]
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class Throttle:
-    """At most ``max_running`` jobs run at once, of all specs that name it.
+    """At most ``max_running`` specs run at once, of all that name it.
 
-    A job counts as running for at least ``min_seconds``, however soon it ends,
+    A spec counts as running for at least ``min_seconds``, however soon it ends,
     which also limits starts: 5 running for 15 s or more is at most 20 a minute.
-    A batch is one job. Only jobs on workers count, those of every script that
-    shares the manager. If specs give one name different numbers, each starts
-    by its own.
+    A batch takes no more specs than there is room for. Only specs on workers
+    count, those of every script that shares the manager. If specs give one name
+    different numbers, each starts by its own.
     """
 
     name: str
