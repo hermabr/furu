@@ -103,6 +103,8 @@ class _Script:
     # The plans it sent lines of, by file: its launch's, and one for each
     # process whose create() asked for specs.
     plans: dict[Path, _Plan] = field(default_factory=dict)
+    # How each spec it asked for runs while this script answers for it.
+    placed: dict[str, _Placed] = field(default_factory=dict)
 
     def send(self, message: _ToScript) -> None:
         with suppress(ConnectionClosed):
@@ -159,8 +161,8 @@ class Manager:
     # What every spec that is not finished waits for.
     dag: Dag = field(default_factory=Dag)
     # The specs that a connected script asked for and that are not finished,
-    # each under the plan that sent it first, and the scripts that asked. The
-    # first of them answers for the spec.
+    # and the scripts that asked. The first of them answers for the spec, which
+    # runs as that script placed it.
     placed: dict[str, _Placed] = field(default_factory=dict)
     asked_by: dict[str, list[_Script]] = field(default_factory=dict)
     # The specs nobody has started that wait for nothing, in the order they
@@ -335,6 +337,7 @@ class Manager:
             )
             for spec in group.specs:
                 holds[spec] = []
+                script.placed.setdefault(spec, placed)
                 if spec in self.gave_up:
                     self.gave_up.remove(spec)
                     self.placed[spec], self.asked_by[spec] = placed, [script]
@@ -409,17 +412,21 @@ class Manager:
                 self._queue(spec)
         self.dag.ready.clear()
 
-    def _unqueue(self, spec: str) -> None:
+    def _unqueue(self, spec: str) -> bool:
+        """Take ``spec`` out of the unstarted ones; return whether it was one."""
         placed = self.placed[spec]
         for pool, batch in placed.pools.items():
             batches = self.unstarted.get(pool, {})
             plans = batches.get(batch.batch, {})
             queue = plans.get(placed.plan, {})
-            queue.pop(spec, None)
+            if spec not in queue:  # nor in any other pool's
+                return False
+            del queue[spec]
             if not queue:
                 plans.pop(placed.plan, None)
             if not plans:
                 batches.pop(batch.batch, None)
+        return True
 
     def _unstop(self, spec: str) -> None:
         if (stopped := self.stopped_in.pop(spec, None)) is not None:
@@ -432,6 +439,25 @@ class Manager:
         self._unstop(spec)
         self.gave_up.discard(spec)
         del self.placed[spec], self.asked_by[spec]
+
+    def _unask(self, script: _Script, spec: str) -> bool:
+        """``script`` no longer wants ``spec``; return whether nobody does.
+
+        If it answered for the spec, the next script that asked now does.
+        """
+        asked = self.asked_by[spec]
+        answered = asked[0] is script
+        asked.remove(script)
+        if not asked:
+            self._forget(spec)
+        elif answered:
+            queued = self._unqueue(spec)
+            self.placed[spec] = asked[0].placed[spec]
+            if queued:
+                self._queue(spec)
+            elif spec in self.stopped_in:
+                self.stopped_in[spec].held = False
+        return not asked
 
     def _start_pool(self, key: str, definition: Pool) -> None:
         logger.info("starting pool %s", key)
@@ -500,9 +526,7 @@ class Manager:
                 self.outbox.append((asked, reply))
                 # It counts them as ended, so they no longer run for it.
                 for spec in blocked:
-                    self.asked_by[spec].remove(asked)
-                    if not self.asked_by[spec]:
-                        self._forget(spec)
+                    if self._unask(asked, spec):
                         self.dag.complete(spec)
             self._queue_ready()
             self.lock.notify_all()
@@ -546,17 +570,9 @@ class Manager:
         running = {spec for lease in self.leases.values() for spec in lease.specs}
         dropped = 0
         for spec, asked in list(self.asked_by.items()):
-            if script not in asked:
-                continue
-            answered = asked[0] is script
-            asked.remove(script)
-            if not asked:
-                self._forget(spec)
-                if spec not in running:
-                    self.dag.complete(spec)
-                    dropped += 1
-            elif answered and spec in self.stopped_in:
-                self.stopped_in[spec].held = False
+            if script in asked and self._unask(script, spec) and spec not in running:
+                self.dag.complete(spec)
+                dropped += 1
         self._queue_ready()
         return dropped
 
