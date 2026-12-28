@@ -1537,9 +1537,11 @@ def _sized(*gpus: int, limited: bool = False) -> list[SizedRunLeaf]:
     return [SizedRunLeaf(gpus=n, nth=i, limited=limited) for i, n in enumerate(gpus)]
 
 
-def _fill(manager: Manager, worker: str = "w") -> list[_Lease]:
+def _fill(
+    manager: Manager, worker: str = "w", backend: WorkerBackend = SHARED
+) -> list[_Lease]:
     """Lease jobs to ``worker`` until it gets no more."""
-    return list(iter(lambda: _lease(manager, SHARED, worker=worker), None))
+    return list(iter(lambda: _lease(manager, backend, worker=worker), None))
 
 
 def _gpus(leases: Sequence[_Lease]) -> list[int]:
@@ -1594,7 +1596,7 @@ def test_an_urgent_job_stops_the_least_urgent_ones_it_needs_the_room_of() -> Non
 
 
 def test_of_several_workers_the_one_with_the_least_to_lose_makes_room() -> None:
-    objs = _sized(5, 4, 4, 1, 1, 4, 4, 4, 8)
+    objs = _sized(5, 4, 4, 1, 1, 4, 4, 4)
     manager = _manager(objs[:1], backends=[SHARED])
     (large,) = _fill(manager, "w1")
     _submit(manager, objs[1:3], backends=[SHARED], priority=1)
@@ -1608,13 +1610,17 @@ def test_of_several_workers_the_one_with_the_least_to_lose_makes_room() -> None:
     _submit(manager, objs[4:5], backends=[SHARED], priority=2)
     assert _told_to_stop(manager) == []  # it fits on w1 as it is
     assert _gpus(_fill(manager, "w1")) == [1]
-    # The large one is enough for the first of these, and the others are told at once.
-    _submit(manager, objs[5:8], backends=[SHARED], priority=2)
-    assert _told_to_stop(manager) == [large, *fours]
-    # Nothing can make room for this one, which goes before the next.
-    _submit(manager, objs[8:], backends=[SHARED], priority=3)
-    _submit(manager, _sized(0), backends=[SHARED], priority=2)
+    # One at a time: where the first starts decides what the next one needs.
+    _submit(manager, objs[5:7], backends=[SHARED], priority=2)
+    assert _told_to_stop(manager) == [large]
+    _submit(manager, objs[7:8], backends=[SHARED], priority=2)
     assert _told_to_stop(manager) == []
+    _end(manager, large, KILLED)
+    assert _told_to_stop(manager) == []  # it is about to start
+    assert _gpus(_fill(manager, "w1")) == [4]
+    assert _told_to_stop(manager) == fours[1:]
+    _end(manager, fours[1], KILLED)
+    assert _gpus(_fill(manager, "w2")) == [4]
 
 
 @pytest.mark.parametrize("result", [KILLED, JobCompletedResult()])
@@ -1627,11 +1633,10 @@ def test_a_stopped_job_runs_again_as_it_was_and_loses_no_retry(
     _submit(manager, [BatchedRunLeaf(value=9)], plan_path=_plan("e2"))
     _submit(manager, [RunLeaf(value=2)], priority=1)
     assert _told_to_stop(manager) == [lease]
-    _sent(manager)
+    assert any(isinstance(message, WarningMessage) for message in _sent(manager))
     _end(manager, lease, result)
 
-    (message,) = _sent(manager)
-    assert isinstance(message, WarningMessage if result is KILLED else ResultMessage)
+    assert len(_sent(manager)) == (0 if result is KILLED else 1)
     assert _leased(manager).specs == _ids([RunLeaf(value=2)])
     assert _leased(manager).specs == _ids([BatchedRunLeaf(value=9)])
     after = _lease(manager)
@@ -1663,6 +1668,55 @@ def test_one_job_makes_room_for_an_urgent_one_that_two_pools_can_run() -> None:
     assert _told_to_stop(manager) == []
 
 
+def test_the_least_urgent_of_the_jobs_on_several_workers_is_stopped() -> None:
+    manager = _manager([RunLeaf(value=0)])
+    least = _leased(manager)
+    _submit(manager, [RunLeaf(value=1)], priority=1)
+    _leased(manager)
+    _submit(manager, [RunLeaf(value=2)], priority=2)
+    assert _told_to_stop(manager) == [least]
+
+
+def test_specs_that_start_as_one_job_stop_only_one() -> None:
+    manager = _manager([RunLeaf(value=value) for value in range(2)])
+    _leased(manager), _leased(manager)
+    batch = [BatchedRunLeaf(value=value) for value in range(2)]
+    _submit(manager, batch, priority=1)
+    _submit(manager, batch[:1], priority=2)
+    (lease,) = _told_to_stop(manager)
+    _end(manager, lease, KILLED)
+    assert _leased(manager).specs == _ids(batch)
+    assert _told_to_stop(manager) == []
+
+
+def test_no_job_is_stopped_where_the_room_is_kept_for_another() -> None:
+    other = replace(SHARED, labels=("other",))  # has no worker yet
+    kept = [SizedRunLeaf(gpus=5, nth=0, preemptible=False)]
+    manager = _manager([*kept, *_sized(1, 1)], backends=[SHARED])
+    assert len(_fill(manager)) == 3
+    _submit(manager, _sized(4), backends=[SHARED], priority=3)
+    _submit(manager, _sized(5), backends=[SHARED, other], priority=2)
+    assert _told_to_stop(manager) == []
+
+
+def test_a_job_nobody_wants_leaves_its_room_to_the_urgent_one() -> None:
+    manager = _manager([RunLeaf(value=0)])
+    _leased(manager)
+    _submit(manager, [RunLeaf(value=1)])
+    unwanted = _leased(manager)
+    manager._tell_to_stop(unwanted)  # as _cancel does
+    manager._drop(manager.scripts[1])
+    _submit(manager, [RunLeaf(value=2)], priority=1)
+    assert _told_to_stop(manager) == []
+    # One who asks for it before it ended does not lose a retry.
+    _submit(manager, [RunLeaf(value=1)])
+    _sent(manager)
+    _end(manager, unwanted, KILLED)
+    assert _sent(manager) == []
+    assert _leased(manager).specs == _ids([RunLeaf(value=2)])
+    assert _leased(manager).specs == _ids([RunLeaf(value=1)])
+
+
 def test_a_retry_of_an_urgent_job_finds_the_room_that_was_made_for_it() -> None:
     leaf, urgent = RunLeaf(value=1), RunLeaf(value=2)
     manager = _manager([leaf])
@@ -1691,41 +1745,59 @@ def test_whatever_is_asked_for_only_less_urgent_jobs_stop_and_all_end(
     seed: int,
 ) -> None:
     random = Random(seed)
-    manager = _manager(_sized(0, 1), backends=[SHARED])
-    workers = [f"w{n}" for n in range(random.randint(1, 3))]
-    for worker in workers:
-        _connect(manager, SHARED, worker)
+    other = replace(SHARED, labels=("other",))
+    manager = _manager(_sized(0, 1), backends=[SHARED, other])
+    workers = [(SHARED, f"w{n}") for n in range(random.randint(1, 3))]
+    workers += [(other, f"o{n}") for n in range(random.randint(0, 2))]
+    for backend, worker in workers:
+        _connect(manager, backend, worker)
+
+    def fill() -> list[_Lease]:
+        return [
+            lease
+            for backend, worker in random.sample(workers, len(workers))
+            for lease in _fill(manager, worker, backend)
+        ]
 
     def launch(lease: _Lease) -> int:
         return max(manager.dag.nodes[spec].priority for spec in lease.specs)
 
     for step in range(60):
         if step < 40 and random.random() < 0.5:
+            backends = random.choice([[SHARED], [SHARED, other], [other, SHARED]])
             objs = [
                 SizedRunLeaf(
                     gpus=random.choice([0, 1, 1, 4, 5, 8]),
                     nth=100 * step + n,
-                    limited=random.random() < 0.2,
+                    # One in the other pool could take the slot meanwhile.
+                    limited=random.random() < 0.2 and backends == [SHARED],
                     preemptible=random.random() < 0.8,
                 )
                 for n in range(random.randint(1, 4))
             ]
-            _submit(manager, objs, backends=[SHARED], priority=random.randint(0, 3))
+            _submit(manager, objs, backends=backends, priority=random.randint(0, 3))
         # Until nothing more changes, no job ends by itself.
         for _ in range(100):
+            # Otherwise one may be about to start on a worker of the other pool.
+            if taken := random.random() < 0.5:
+                fill()
             stopped = _told_to_stop(manager)
-            waiting = [
-                manager.dag.nodes[first].priority
-                for _, first, _, _ in manager._starts(SHARED.pool_key)
-            ]
+            started = []
             for lease in stopped:
                 assert manager.placed[lease.specs[0]].preemptible
-                assert launch(lease) < max(waiting)
-            for lease in stopped:
                 _end(manager, lease, KILLED)
-                for worker in workers:
-                    _fill(manager, worker)
-            if not stopped and not any(_fill(manager, worker) for worker in workers):
+                started += fill()
+            # One that needed its room has it, or the throttle slot it left.
+            for lease in stopped:
+                assert (
+                    not taken
+                    or lease.throttle
+                    or any(
+                        launch(one) > launch(lease) and one.worker == lease.worker
+                        for one in started
+                    )
+                )
+            if not stopped and not fill():
                 break
         else:
             raise AssertionError("jobs stop one another for ever")
@@ -1733,8 +1805,7 @@ def test_whatever_is_asked_for_only_less_urgent_jobs_stop_and_all_end(
         if running and random.random() < 0.7:
             _end(manager, random.choice(running))
     while manager.placed:
-        for worker in workers:
-            _fill(manager, worker)
+        fill()
         _end(manager, next(iter(manager.leases.values())))
 
 

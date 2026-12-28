@@ -54,10 +54,8 @@ from furu.storage._layout import (
     attempt_parent_in,
     attempts_dir_in,
     list_names,
-    run_name,
 )
 from furu.storage.events import read_events
-from furu.utils import format_duration
 from furu.worker.loop import worker_loop
 from furu.worker.messages import (
     Batch,
@@ -163,7 +161,7 @@ class _Lease:
     worker: str
     throttle: Throttle | None
     started: float
-    # Whether it was told to stop, for a more urgent job.
+    # Whether it was told to stop: for a more urgent job, or as nobody wants it.
     gives_way: bool = False
 
 
@@ -336,7 +334,7 @@ class Manager:
                 self.scripts.remove(script)
                 dropped = self._drop(script)
                 running = sum(
-                    not any(spec in self.placed for spec in lease.specs)
+                    self.placed.keys().isdisjoint(lease.specs)
                     for lease in self.leases.values()
                 )
                 self.lock.notify_all()
@@ -612,11 +610,10 @@ class Manager:
             ]
             dropped = self._drop(script)
             unwanted = [
-                lease
-                for lease in running
-                if not any(spec in self.placed for spec in lease.specs)
+                lease for lease in running if self.placed.keys().isdisjoint(lease.specs)
             ]
-            self.outbox += [(l, CancelMessage(job=l.job.id)) for l in unwanted]
+            for lease in unwanted:
+                self._tell_to_stop(lease)
             self.lock.notify_all()
         logger.info(
             "cancelled %d queued and %d running jobs from %s",
@@ -697,9 +694,8 @@ class Manager:
 
         Specs that did not complete are a stopped batch for each script that
         answers for some, held until it says whether they run again. Those of a
-        job that gave way do, and its script hears of no failed attempt.
+        job that was told to stop do, and that is no failed attempt.
         """
-        gave_way = lease.gives_way and isinstance(result, JobFailedResult)
         if (throttle := lease.throttle) is not None:
             until = lease.started + throttle.min_seconds
             self.cooling += [(throttle.name, until)] * len(lease.specs)
@@ -717,22 +713,16 @@ class Manager:
                 self._forget(spec)
                 self.dag.complete(spec)
         elif theirs:
+            gave_way = lease.gives_way and isinstance(result, JobFailedResult)
             for spec in theirs:
                 self._unstop(spec)  # found on disk when its script came back
-                told.setdefault(self.asked_by[spec][0], []).append(spec)
+                if not gave_way:
+                    told.setdefault(self.asked_by[spec][0], []).append(spec)
             self._stop(theirs, lease.job.folder, held=not gave_way)
         self._queue_ready()
         seconds = time.monotonic() - lease.started
         for script, specs in told.items():
-            message = (
-                WarningMessage(
-                    reason=f"{lease.job.label} was stopped after "
-                    f"{format_duration(seconds)} for a more urgent job; it runs "
-                    "again later"
-                )
-                if gave_way
-                else ResultMessage(object_ids=specs, result=result, seconds=seconds)
-            )
+            message = ResultMessage(object_ids=specs, result=result, seconds=seconds)
             self.outbox.append((script, message))
 
     def _lease(
@@ -770,49 +760,53 @@ class Manager:
         self.lock.wait(timeout=min(_IDLE_CHECK_INTERVAL_S, timeout, *opens))
 
     def _keep_making_room(self) -> None:
-        while not self.stopping:
+        while True:
             for pool in list(self.last_asked):
                 self._check_stopped(pool)
             with self.lock:
+                if self.stopping:
+                    return
                 self._make_room()
-                if not self.outbox and not self.stopping:
+                if not self.outbox:
                     self._wait()
             self._flush()
 
     def _make_room(self) -> None:
-        """Stop the jobs whose room more urgent ones need, which fit nowhere.
+        """Stop the jobs whose room the most urgent waiting one needs, if it fits nowhere.
 
-        Puts what could start, in order, on a worker it fits on. For a job that
-        fits on none, it stops what is least urgent on one worker, and no more
-        than that needs. Jobs behind one that nothing can make room for wait.
-        A job that was told to stop counts as gone, so to do this again before
-        it has ended stops no other.
+        That one is what its pool hands out next, and no more is stopped than it
+        needs, on one worker. One at a time: only once it has the room is it known
+        what the next one needs.
         """
+        if any(lease.gives_way for lease in self.leases.values()):
+            return
+        nexts = {
+            pool: start
+            for pool in self.last_asked
+            for start in islice(self._starts(pool), 1)
+        }
         # Each worker's jobs, the least urgent last, and of those the newest.
-        # One that is not to be stopped comes first, and so does one with a spec
-        # that no script wants now, as nobody would run it again.
         jobs: dict[tuple[str, str], list[tuple[_Rank, float, _Lease]]]
         jobs = {worker: [] for worker in self.workers.values()}
         for lease in self.leases.values():
-            its = jobs.setdefault((lease.pool, lease.worker), [])
-            placed = [self.placed.get(spec) for spec in lease.specs]
+            # One with a spec that no script wants now stays too: nobody would
+            # run it again.
+            placed = map(self.placed.get, lease.specs)
             stays = not all(one and one.preemptible for one in placed)
-            if not lease.gives_way:
-                rank = (-math.inf, 0) if stays else self._batch_rank(lease)
-                its.append((rank, lease.started, lease))
+            rank = (-math.inf, 0) if stays else self._batch_rank(lease)
+            jobs.setdefault((lease.pool, lease.worker), []).append(
+                (rank, lease.started, lease)
+            )
         for its in jobs.values():
             its.sort(key=lambda job: job[:2])
-        rooms = {worker: self.last_asked[worker[0]].worker for worker in jobs}
-        least = max((its[-1][0][0] for its in jobs.values() if its), default=-math.inf)
 
-        def place(first: str, urgent: float) -> bool:
-            pools = self.placed[first].pools
+        for (urgent, _), first, *_ in sorted(nexts.values()):
             ways = []
-            for worker, its in jobs.items():
-                if worker[0] not in pools:
+            for (pool, _), its in jobs.items():
+                if pool not in nexts or nexts[pool][1] != first:
                     continue
-                whole = self.last_asked[worker[0]].worker
-                share, room = pools[worker[0]].share or whole, rooms[worker]
+                room = whole = self.last_asked[pool].worker
+                share = self.placed[first].pools[pool].share or whole
                 stop = []
                 for job in its:
                     left = room - (job[-1].job.share or whole)
@@ -822,29 +816,22 @@ class Manager:
                     else:
                         room = left
                 if room.fits(share):
-                    cost = (stop[0][0], len(stop), -stop[0][1]) if stop else ()
-                    ways.append((cost, worker, share, stop))
-            if not ways:
-                return False
-            _, worker, share, stop = min(ways, key=lambda way: way[0])
-            rooms[worker] -= share
-            for job in stop:
-                jobs[worker].remove(job)
-                lease = job[-1]
-                lease.gives_way = True
-                logger.info("stopping %s for %s", lease.job.label, first)
-                self.outbox.append((lease, CancelMessage(job=lease.job.id)))
-            return True
+                    if not stop:
+                        return  # about to start there
+                    ways.append(stop)
+            if ways:
+                # The least urgent jobs, then the fewest, then the newest.
+                for *_, lease in max(ways, key=lambda s: (s[0][0], -len(s), s[0][1])):
+                    self._tell_to_stop(lease)
+                    reason = f"{lease.job.label} is stopped for a more urgent job"
+                    logger.info("%s, %s", reason, first)
+                    scripts = {self.asked_by[spec][0] for spec in lease.specs}
+                    self.outbox += [(s, WarningMessage(reason=reason)) for s in scripts]
+                return
 
-        seen = set()
-        for pool in self.last_asked:
-            for (urgent, _), first, cap, count in self._starts(pool):
-                if urgent >= least:
-                    break
-                if first not in seen:  # placed for an earlier pool
-                    seen.add(first)
-                    if not all(place(first, urgent) for _ in range(-(-count // cap))):
-                        break
+    def _tell_to_stop(self, lease: _Lease) -> None:
+        lease.gives_way = True
+        self.outbox.append((lease, CancelMessage(job=lease.job.id)))
 
     def _check_stopped(self, pool: str) -> bool:
         """Check whether due stopped batches' working folders are free.
@@ -933,27 +920,21 @@ class Manager:
         )
         # A stopped batch may be about to start: its script has yet to say so, or
         # its folder to be looked at. What is less urgent would only be stopped.
-        coming = min(
+        coming = next(
             (
                 self._batch_rank(stopped)[0]
                 for stopped in self._startable(pool, held=True)
                 if stopped.why == ""
             ),
-            default=math.inf,
+            math.inf,
         )
         for (urgent, _), lead, cap, _ in self._starts(pool, room=room, keep=keep):
             if urgent > coming:
                 return None
             throttle = self.placed[lead].throttle
-            specs = self._fill(pool, lead, cap)
+            job = self._fill(pool, lead, cap)
             lease = self.leases[connection] = _Lease(
-                connection,
-                specs,
-                self._job(specs, pool),
-                pool,
-                worker,
-                throttle,
-                time.monotonic(),
+                connection, job.specs, job, pool, worker, throttle, time.monotonic()
             )
             return lease
         return None
@@ -1029,7 +1010,7 @@ class Manager:
             if lease.throttle is not None:
                 running[lease.throttle.name] += len(lease.specs)
         heaps = self.leads.get(pool, {})
-        if room is None:
+        if soon:
             # All may be needed, not only the first. Sorted, each is still a heap.
             for key, heap in list(heaps.items()):
                 heap[:] = sorted(entry for entry in heap if entry[-1])
@@ -1095,7 +1076,7 @@ class Manager:
         ]
         return sorted(startable, key=self._batch_rank)
 
-    def _fill(self, pool: str, lead: str, cap: int) -> list[str]:
+    def _fill(self, pool: str, lead: str, cap: int) -> Job:
         """Take up to ``cap`` specs that run as ``lead`` does, for a worker of ``pool``.
 
         A stopped batch goes out alone and in its order, so that it goes on in its
@@ -1129,12 +1110,10 @@ class Manager:
                 self._unqueue(spec)
 
         script = self.asked_by[specs[0]][0]
-        label = _group_label(specs[0], len(specs))
-        run = run_name([spec.rpartition(":")[2] for spec in specs])
-        folder = attempt_parent_in(placed.class_dir, run)
-        if stopped is not None and stopped.folder != folder:
+        job = self._job(specs, pool)
+        if stopped is not None and stopped.folder != job.folder:
             reason = (
-                f"{label} starts in a new working folder: it is only part of a batch "
+                f"{job.label} starts in a new working folder: it is only part of a batch "
                 "that stopped, so what the batch had done is dropped. Its working "
                 f"folder stays in attempts/: {stopped.folder}"
             )
@@ -1147,7 +1126,7 @@ class Manager:
                 if other is not listed and (placed.class_dir, plans) not in self.warned:
                     self.warned.add((placed.class_dir, plans))
                     reason = (
-                        f"{label} is a smaller batch than its worker can take "
+                        f"{job.label} is a smaller batch than its worker can take "
                         f"({cap}), while unstarted specs with the same batch "
                         "key wait: a batch holds specs from one plan, and those "
                         f"are listed in {other.launch.plan}, not "
@@ -1155,7 +1134,7 @@ class Manager:
                     )
                     logger.warning("%s", reason)
                     self.outbox.append((script, WarningMessage(reason=reason)))
-        return specs
+        return job
 
     def asked(self, pool: str) -> list[Pool]:
         """What each connected script asks of ``pool``'s workers, newest last."""

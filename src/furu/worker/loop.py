@@ -70,7 +70,7 @@ def worker_loop(url: str, *, ask: Callable[[], None] | None = None) -> bool:
     job: messages.Job | None = None
     started = 0.0
     cancelled = threading.Event()  # replaced with each new job
-    cancel: str | None = None  # the job last cancelled, which may be yet to come
+    cancels: set[str | None] = set()  # a job's can come before the job
     execution_log: Path | None = None
     connected = True
     try:
@@ -113,10 +113,11 @@ def worker_loop(url: str, *, ask: Callable[[], None] | None = None) -> bool:
                                 extra={"path": job.folder},
                             )
                         cancelled = threading.Event()
-                        if job.id == cancel:
+                        if job.id in cancels:
                             cancelled.set()
                         _start_job_thread(job, child_slot, cancelled, events)
                     case messages.CancelMessage(job=cancel):
+                        cancels.add(cancel)
                         if job is not None and job.id == cancel:
                             note("cancelled %s; killing child", job.label)
                             cancelled.set()
