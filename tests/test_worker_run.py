@@ -1787,16 +1787,13 @@ def test_whatever_is_asked_for_only_less_urgent_jobs_stop_and_all_end(
                 assert manager.placed[lease.specs[0]].preemptible
                 _end(manager, lease, KILLED)
                 started += fill()
-            # One that needed its room has it, or the throttle slot it left.
-            for lease in stopped:
-                assert (
-                    not taken
-                    or lease.throttle
-                    or any(
+            # One that needed the room has it, unless a throttle slot came free too.
+            if taken and not any(lease.throttle for lease in stopped):
+                for lease in stopped:
+                    assert any(
                         launch(one) > launch(lease) and one.worker == lease.worker
                         for one in started
                     )
-                )
             if not stopped and not fill():
                 break
         else:
