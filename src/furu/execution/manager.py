@@ -727,12 +727,13 @@ class Manager:
             with self.lock:
                 if self.stopping or connection.state is not State.OPEN:
                     return None
-                if worker not in self._busy(pool):
+                busy = self._busy(pool)
+                if worker not in busy:
                     self.idle.setdefault(connection, (pool, time.monotonic()))
-                lease = self._hand_out(connection, pool, worker)
+                lease = self._hand_out(connection, pool, worker, busy)
                 if lease is not None:
                     self.idle.pop(connection, None)
-                elif (left := self._idle_left(connection, pool)) <= 0:
+                elif (left := self._idle_left(connection, pool, len(busy))) <= 0:
                     return None  # closes the connection, so the worker exits
                 else:
                     # Nobody notifies when a throttle's min_seconds are over.
@@ -792,39 +793,40 @@ class Manager:
         return left
 
     def _hand_out(
-        self, connection: ServerConnection, pool: str, worker: str
+        self,
+        connection: ServerConnection,
+        pool: str,
+        worker: str,
+        busy: dict[str, Worker],
     ) -> _Lease | None:
         """Give ``worker``, one of ``pool``, its next job, if there is one for it.
 
         The highest priority goes first. Of equals, unstarted specs do, in the
-        order they became ready, and then stopped batches. If the first does not
-        fit beside the worker's other jobs, its share is kept for it, and only
-        jobs that fit in the rest go ahead of it.
+        order they became ready, and then stopped batches. One that does not fit
+        beside the worker's other jobs is passed over, but the ``busy`` worker
+        with the most room keeps the first one's share of it free.
         """
         # Workers of an earlier manager can come on top of those this one started.
-        busy = self._busy(pool)
+        rank = [*busy, worker].index(worker)
         asked = self.asked(pool)
         if asked and all(
-            isinstance(a, SlurmPool) and len({*busy, worker}) > a.max_workers
-            for a in asked
+            isinstance(a, SlurmPool) and rank >= a.max_workers for a in asked
         ):
             return None
-        whole = self.last_asked[pool].worker
-        room = busy.get(worker, whole)
-        start = next(self._starts(pool), None)
-        if start is not None and not room.fits(share := start[-1]):
-            start = next(self._starts(pool, within=room - share), None)
-        if start is None:
-            return None
-        lead, cap, _, _ = start
-        throttle = self.placed[lead].throttle
-        specs = self._fill(pool, lead, cap)
-        lease = self.leases[connection] = _Lease(
-            specs, self._job(specs, pool), pool, worker, throttle, time.monotonic()
+        room = busy.get(worker, self.last_asked[pool].worker)
+        keep = worker == max(
+            busy, key=lambda w: (busy[w].gpus, busy[w].cpus), default=None
         )
-        return lease
+        for lead, cap, _ in self._starts(pool, room=room, keep=keep):
+            throttle = self.placed[lead].throttle
+            specs = self._fill(pool, lead, cap)
+            lease = self.leases[connection] = _Lease(
+                specs, self._job(specs, pool), pool, worker, throttle, time.monotonic()
+            )
+            return lease
+        return None
 
-    def _idle_left(self, connection: ServerConnection, pool: str) -> float:
+    def _idle_left(self, connection: ServerConnection, pool: str, busy: int) -> float:
         """How many seconds an idle worker of ``pool`` still waits for a job.
 
         Busy workers rank first, then idle ones, the longest idle last. The nth
@@ -837,7 +839,7 @@ class Manager:
         if connection not in self.idle:
             return math.inf
         idle = [worker for worker, (its, _) in self.idle.items() if its == pool]
-        rank = len(self._busy(pool)) + len(idle) - idle.index(connection)
+        rank = busy + len(idle) - idle.index(connection)
         waits = [
             a.idle_timeout_seconds if isinstance(a, SlurmPool) else math.inf
             for a in self.asked(pool) or [self.last_asked[pool]]
@@ -869,19 +871,23 @@ class Manager:
         )
 
     def _starts(
-        self, pool: str, *, soon: bool = False, within: Worker | None = None
-    ) -> Iterator[tuple[str, int, int, Worker]]:
-        """What ``pool`` can start, in order: a first spec, the job's cap, how many
-        specs, and what each job gets of its worker.
+        self,
+        pool: str,
+        *,
+        soon: bool = False,
+        room: Worker | None = None,
+        keep: bool = False,
+    ) -> Iterator[tuple[str, int, int]]:
+        """What ``pool`` can start, in order: a first spec, the job's cap, how many specs.
 
         A stopped batch waits until its throttle has room for all of it, as one
         that is cut starts over, unless its throttle never has that much. With
         ``soon``, also what a worker started now could be in time for: slots
         about to open, and stopped batches whose working folder is not free yet.
-        With ``within``, only what fits in it.
+        With ``room``, only what fits in it, and with ``keep`` only what also
+        leaves the first that does not its share.
         """
         whole = self.last_asked[pool].worker
-        within = within or whole
         now = time.monotonic()
         self.cooling = [(name, until) for name, until in self.cooling if until > now]
         ahead = _SLOT_WAIT_S if soon else 0.0
@@ -897,39 +903,40 @@ class Manager:
                 if not heap:
                     del heaps[key]
 
-        def queues(throttle: Throttle | None, heap: list[_Entry]) -> Iterator[_Entry]:
+        def queues(
+            throttle: Throttle | None, share: Worker | None, heap: list[_Entry]
+        ) -> Iterator[_Entry]:
             while heap and not heap[0][-1]:
                 heappop(heap)
             for entry in heap:
                 if throttle and running[throttle.name] >= throttle.max_running:
                     return
                 yield entry
+                if room is not None and not room.fits(share or whole):
+                    return
 
         # Of equals, the unstarted go first.
         stopped = (
             (self._stopped_rank(batch), ticket, batch.specs)
             for ticket, batch in enumerate(self._startable(pool), self.tickets + 1)
-            if (soon or batch.why is None)
-            and within.fits(self.placed[batch.specs[0]].pools[pool].share or whole)
+            if soon or batch.why is None
         )
-        unstarted = (
-            queues(throttle, heap)
-            for (throttle, share), heap in heaps.items()
-            if within.fits(share or whole)
-        )
+        unstarted = (queues(*key, heap) for key, heap in heaps.items())
         for _, _, specs in merge(*unstarted, stopped):
             first, count = next(iter(specs)), len(specs)
             least = count if first in self.stopped_in else 1
             placed = self.placed[first]
-            batch = placed.pools[pool]
-            cap = batch.cap
+            cap, share = placed.pools[pool].cap, placed.pools[pool].share or whole
             if (throttle := placed.throttle) is not None:
-                room = throttle.max_running - running[throttle.name]
-                if room < min(least, throttle.max_running):
+                free = throttle.max_running - running[throttle.name]
+                if free < min(least, throttle.max_running):
                     continue
-                cap, count = min(cap, room), min(count, room)
+                cap, count = min(cap, free), min(count, free)
                 running[throttle.name] += count
-            yield first, cap, count, batch.share or whole
+            if room is None or room.fits(share):
+                yield first, cap, count
+            elif keep:
+                room, keep = room - share, False
 
     def _rank(self, spec: str) -> _Rank:
         return -self.dag.nodes[spec].priority, -self.placed[spec].specs[spec]
@@ -1051,7 +1058,8 @@ class Manager:
             max_workers = max((a.max_workers for a in self.asked(pool)), default=0)
             whole = self.last_asked[pool].worker
             rooms = list(self._busy(pool).values())
-            for _, cap, count, share in self._starts(pool, soon=True):
+            for first, cap, count in self._starts(pool, soon=True):
+                share = self.placed[first].pools[pool].share or whole
                 jobs, index = -(-count // cap), 0
                 while jobs:
                     if index == len(rooms):

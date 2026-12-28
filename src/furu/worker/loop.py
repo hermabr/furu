@@ -72,7 +72,6 @@ def worker_loop(url: str, *, ask: Callable[[], None] | None = None) -> bool:
     cancelled = threading.Event()  # replaced with each new job
     execution_log: Path | None = None
     connected = True
-    asks = True
     try:
         with connect(url, max_size=None) as connection:
             threading.Thread(
@@ -96,7 +95,6 @@ def worker_loop(url: str, *, ask: Callable[[], None] | None = None) -> bool:
                         started = time.monotonic()
                         if job.share is not None:
                             assert ask is not None
-                            asks = False
                             ask()
                         if own_output:
                             if job.execution_log != execution_log:
@@ -131,7 +129,6 @@ def worker_loop(url: str, *, ask: Callable[[], None] | None = None) -> bool:
                                 job.label,
                                 format_duration(time.monotonic() - started),
                             )
-                        job = None
                         if connected:
                             try:
                                 connection.send(
@@ -141,10 +138,11 @@ def worker_loop(url: str, *, ask: Callable[[], None] | None = None) -> bool:
                                 )
                             except ConnectionClosed:
                                 connected = False
+                        if job.share is not None:
+                            return False
+                        job = None
                     case _:
                         assert_never(event)
-        if not asks:
-            return False
         # Only a manager with no more work for this worker closes normally; a
         # shutdown says GOING_AWAY, a crash says ABNORMAL_CLOSURE, and a
         # keepalive ping timeout (e.g. node reboot) says INTERNAL_ERROR.

@@ -81,7 +81,8 @@ class ChildSlot:
         child = self._child
         if child is not None:
             same_process_context = (
-                child.process.poll() is None
+                job.share is None
+                and child.process.poll() is None
                 and child.environment == environment
                 and child.code == job.code
                 and child.config == job.config

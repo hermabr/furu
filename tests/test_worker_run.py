@@ -43,6 +43,7 @@ from furu.storage._layout import (
 )
 from furu.worker import _cli
 from furu.worker.backends.local import LocalThreadWorkerBackend
+from furu.worker.backends.protocol import WorkerBackend
 from furu.worker.backends.slurm.backend import SlurmWorkerBackend
 from furu.worker.backends.slurm.resources import MemoryPerNode, SlurmResources
 from furu.worker.execute import ChildSlot
@@ -126,7 +127,7 @@ def _captured_furu_logs(caplog: pytest.LogCaptureFixture) -> Generator[None]:
 def _new_run(
     objs: Sequence[Spec],
     *,
-    backends: Sequence[LocalThreadWorkerBackend] = (CPU_POOL, GPU_POOL),
+    backends: Sequence[WorkerBackend] = (CPU_POOL, GPU_POOL),
     max_retries_per_object: int | None = None,
     plan_path: Path | None = None,
     priority: int = 0,
@@ -175,7 +176,7 @@ def _submit(
     manager: Manager,
     objs: Sequence[Spec],
     *,
-    backends: Sequence[LocalThreadWorkerBackend] = (CPU_POOL, GPU_POOL),
+    backends: Sequence[WorkerBackend] = (CPU_POOL, GPU_POOL),
     max_workers: int = 10,
     plan_path: Path | None = None,
     priority: int = 0,
@@ -200,7 +201,7 @@ def _submit(
 def _manager(
     objs: Sequence[Spec],
     *,
-    backends: Sequence[LocalThreadWorkerBackend] = (CPU_POOL, GPU_POOL),
+    backends: Sequence[WorkerBackend] = (CPU_POOL, GPU_POOL),
     max_workers: int = 10,
 ) -> Manager:
     manager = Manager(url="ws://unused", manager_dir=None)
@@ -209,13 +210,15 @@ def _manager(
 
 
 def _lease(
-    manager: Manager, backend: LocalThreadWorkerBackend = CPU_POOL
+    manager: Manager, backend: WorkerBackend = CPU_POOL, worker: str = ""
 ) -> _Lease | None:
     # As Manager._lease does: the stopped batches that are due are checked
     # first, without the lock.
     manager._check_stopped(backend.pool_key)
     connection = cast(ServerConnection, object())
-    return manager._hand_out(connection, backend.pool_key, str(id(connection)))
+    busy = manager._busy(backend.pool_key)
+    worker = worker or str(id(connection))
+    return manager._hand_out(connection, backend.pool_key, worker, busy)
 
 
 def _leased(manager: Manager, backend: LocalThreadWorkerBackend = CPU_POOL) -> _Lease:
@@ -1477,7 +1480,8 @@ def test_idle_workers_of_a_shared_slurm_pool_wait_as_its_scripts_ask(
     monkeypatch.setattr(manager_module.time, "monotonic", lambda: 10.0)
 
     def left() -> list[float]:
-        return [manager._idle_left(worker, "p") for worker in workers]
+        busy = len(manager._busy("p"))
+        return [manager._idle_left(worker, "p", busy) for worker in workers]
 
     # The longest idle is the 4th, which no script asks for. The 3rd waits as
     # the script with 3 workers asks, the others as the more patient one.
@@ -1500,9 +1504,11 @@ def test_idle_workers_of_a_shared_slurm_pool_wait_as_its_scripts_ask(
 class SizedRunLeaf(Spec):
     gpus: int
     nth: int
+    limited: bool = False
 
     def metadata(self) -> Metadata:
-        return Metadata(priority=-self.nth)
+        throttle = Throttle(name="sized", max_running=1) if self.limited else None
+        return Metadata(priority=-self.nth, throttle=throttle)
 
     def runs_on(self, worker: Worker) -> bool:
         return worker.gpus >= self.gpus
@@ -1511,42 +1517,25 @@ class SizedRunLeaf(Spec):
         return "x"
 
 
-def _sized(*gpus: int) -> list[SizedRunLeaf]:
+# Each worker has 8 GPUs with 2 CPUs each, and 4 more CPUs.
+SHARED = SlurmWorkerBackend(
+    max_workers=4,
+    resources=SlurmResources(cpus_per_worker=20, gpus=8, memory=MemoryPerNode(20)),
+    job_sizes=(
+        Worker(memory_gib=1),
+        *(Worker(cpus=2 * n, gpus=n, memory_gib=2 * n) for n in (1, 4, 5)),
+    ),
+)
+
+
+def _sized(*gpus: int, limited: bool = False) -> list[SizedRunLeaf]:
     """Specs that need ``gpus`` each, and go in that order."""
-    return [SizedRunLeaf(gpus=n, nth=nth) for nth, n in enumerate(gpus)]
+    return [SizedRunLeaf(gpus=n, nth=i, limited=limited) for i, n in enumerate(gpus)]
 
 
-def _shared_pool(
-    objs: Sequence[Spec],
-) -> tuple[Manager, Callable[[str], list[_Lease]]]:
-    """A manager asked for ``objs``, and what it leases to a worker until it stops.
-
-    Each worker has 8 GPUs with 2 CPUs each, and 4 more CPUs.
-    """
-    backend = SlurmWorkerBackend(
-        max_workers=4,
-        resources=SlurmResources(cpus_per_worker=20, gpus=8, memory=MemoryPerNode(20)),
-        job_sizes=(
-            Worker(memory_gib=1),
-            *(Worker(cpus=2 * n, gpus=n, memory_gib=2 * n) for n in (1, 4, 5)),
-        ),
-    )
-    run = Run(backends={backend.pool_key: backend}, launch=_launch())
-    submit = run.submit(run.place(objs), _lines(objs, objs), _plan())
-    manager = Manager(url="ws://unused", manager_dir=None)
-    script = _Script(cast(ServerConnection, None), pools=submit.pools)
-    manager.scripts.append(script)
-    manager.last_asked |= submit.pools
-    manager._add(script, submit)
-
-    def leases(worker: str) -> list[_Lease]:
-        def lease() -> _Lease | None:
-            connection = cast(ServerConnection, object())
-            return manager._hand_out(connection, backend.pool_key, worker)
-
-        return list(iter(lease, None))
-
-    return manager, leases
+def _fill(manager: Manager, worker: str = "w") -> list[_Lease]:
+    """Lease jobs to ``worker`` until it gets no more."""
+    return list(iter(lambda: _lease(manager, SHARED, worker=worker), None))
 
 
 def _gpus(leases: Sequence[_Lease]) -> list[int]:
@@ -1554,29 +1543,51 @@ def _gpus(leases: Sequence[_Lease]) -> list[int]:
 
 
 def test_a_worker_runs_the_jobs_that_fit_in_it_in_order() -> None:
-    manager, leases = _shared_pool(_sized(*[1] * 8, 4, *[1] * 4, 8, 1))
+    objs = _sized(*[1] * 8, 4, *[1] * 4, 8, 1)
+    manager = _manager(objs, backends=[SHARED])
 
     for mix in ([1] * 8, [4, 1, 1, 1, 1], [8], [1]):
-        running = leases("w")
+        running = _fill(manager)
         assert _gpus(running) == mix
         for lease in running:
             _end(manager, lease)
 
 
 def test_only_jobs_that_leave_the_first_its_share_go_ahead_of_it() -> None:
-    manager, leases = _shared_pool(_sized(*[1] * 9, 4, *[1] * 4, *[0] * 5))
+    objs = _sized(*[1] * 9, 4, *[1] * 4, *[0] * 5)
+    manager = _manager(objs, backends=[SHARED])
 
     # Of the 4 CPUs left, 2 are kept for the ninth.
-    running = leases("w")
+    running = _fill(manager)
     assert _gpus(running) == [1] * 8 + [0, 0]
     _end(manager, running[0])
-    assert _gpus(leases("w")) == [1]
+    assert _gpus(_fill(manager)) == [1]
     # Next is the one with 4 GPUs: no other gets one until it has them.
     for lease in running[1:4]:
         _end(manager, lease)
-        assert leases("w") == []
+        assert _fill(manager) == []
     _end(manager, running[4])
-    assert _gpus(leases("w")) == [4]
+    assert _gpus(_fill(manager)) == [4]
+
+
+def test_only_the_worker_with_the_most_room_keeps_it_for_the_first_job() -> None:
+    manager = _manager(_sized(5, 5, 4, *[1] * 6), backends=[SHARED])
+
+    (first,) = _fill(manager, "w1")
+    assert _gpus(_fill(manager, "w2")) == [5, 1, 1, 1]
+    assert _fill(manager, "w1") == []
+    _end(manager, first)
+    assert _gpus(_fill(manager, "w1")) == [4, 1, 1, 1]
+
+
+def test_a_job_that_waits_for_room_keeps_its_place_in_its_throttle() -> None:
+    manager = _manager(_sized(5), backends=[SHARED])
+    (running,) = _fill(manager)
+    _submit(manager, _sized(4, 0, limited=True), backends=[SHARED])
+
+    assert _fill(manager) == []
+    _end(manager, running)
+    assert _gpus(_fill(manager)) == [4]
 
 
 @pytest.mark.parametrize(
@@ -1586,13 +1597,12 @@ def test_only_jobs_that_leave_the_first_its_share_go_ahead_of_it() -> None:
 def test_demand_is_how_many_workers_the_jobs_fill(
     gpus: list[int], workers: int
 ) -> None:
-    manager, leases = _shared_pool(_sized(*gpus))
-    (pool,) = manager.last_asked
+    manager = _manager(_sized(*gpus), backends=[SHARED], max_workers=4)
 
-    assert manager.demand(pool) == workers
+    assert manager.demand(SHARED.pool_key) == workers
     # A job that is running takes the same room as one that waits.
-    assert leases("w")
-    assert manager.demand(pool) == workers
+    assert _fill(manager)
+    assert manager.demand(SHARED.pool_key) == workers
 
 
 def test_the_manager_lets_go_of_a_slurm_worker_that_idles_too_long() -> None:
@@ -2419,6 +2429,37 @@ def test_slurm_worker_that_loses_its_manager_finishes_its_job_and_serves_the_nex
     assert leaf.done
     assert second.results == [JobCompletedResult()]
     assert second.paths == ["/workers/slurm:abc/100_0"]
+
+
+def test_a_worker_finishes_all_its_jobs_before_it_looks_for_the_next_manager(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    address = tmp_path / "address.json"
+    address.write_text(json.dumps({"url": "ws://manager"}))
+    finish, all_done = threading.Event(), threading.Event()
+    running = 0
+    seen: list[int] = []
+
+    def loop(url: str, *, ask: Callable[[], None]) -> bool:
+        nonlocal running
+        seen.append(running)
+        if len(seen) <= 2:  # a job that shares the worker
+            running += 1
+            ask()
+            finish.wait(timeout=10)
+            running -= 1
+            return False
+        if len(seen) == 3:  # the manager goes away while both run
+            threading.Timer(0.2, finish.set).start()
+            return True
+        all_done.set()
+        return False
+
+    monkeypatch.setattr(_cli, "worker_loop", loop)
+    threading.Thread(target=_cli.main, args=(address, "slurm:abc/100_0")).start()
+
+    assert all_done.wait(timeout=10)
+    assert seen == [0, 1, 2, 0]
 
 
 @pytest.mark.parametrize("pool", ["slurm:abc", "local:abc"])

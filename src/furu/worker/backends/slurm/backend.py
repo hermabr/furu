@@ -49,7 +49,9 @@ class SlurmWorkerBackend:
         if self.job_sizes and (self.resources.nodes != 1 or not self.worker.memory_gib):
             raise ValueError(f"job_sizes need one node and memory=, got {self}")
         for size in self.job_sizes:
-            if min(size.cpus, size.memory_gib) < 1 or not self.worker.fits(size):
+            if min(
+                size.cpus, size.memory_gib, size.gpus + 1
+            ) < 1 or not self.worker.fits(size):
                 raise ValueError(
                     f"a job size needs a CPU and 1 GiB or more, and at most "
                     f"{self.worker}, got {size}"
@@ -67,9 +69,7 @@ class SlurmWorkerBackend:
     @property
     def pool_key(self) -> str:
         recipe = self.pool().model_dump(exclude={"max_workers", "idle_timeout_seconds"})
-        return "slurm:" + _hash_dict_deterministically(
-            {**recipe, "steps": bool(self.job_sizes)}
-        )
+        return "slurm:" + _hash_dict_deterministically(recipe)
 
     def pool(self) -> SlurmPool:
         match self.export:
