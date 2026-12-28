@@ -113,7 +113,7 @@ class Run:
             )
             if (group := groups.get(how)) is None:
                 group = groups[how] = Group(
-                    specs=[],
+                    specs={},
                     class_dir=obj._class_dir,
                     process=ProcessSettings.from_metadata(metadata),
                     pools={
@@ -121,7 +121,7 @@ class Run:
                     },
                     throttle=metadata.throttle,
                 )
-            group.specs.append(obj.object_id)
+            group.specs[obj.object_id] = metadata.priority
         if nowhere:
             workers = ", ".join(
                 str(backend.worker) for backend in self.backends.values()

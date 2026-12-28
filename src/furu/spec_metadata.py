@@ -45,6 +45,10 @@ class Metadata:
     spawning otherwise. reuse controls when a warm child is kept between jobs.
     code_version "traced" ties the result to the repo code its create() ran;
     the default comes from [tool.furu] code_version (or FURU_CODE_VERSION).
+
+    Of the jobs that wait for a worker, those of the launch with the highest
+    priority go first, and of those the ones with the highest priority here.
+    What a spec waits for does not get its priority.
     """
 
     storage: Path = field(
@@ -55,3 +59,8 @@ class Metadata:
     reuse: Reuse = "same_environment"
     throttle: Throttle | None = None
     code_version: CodeVersion = field(default_factory=lambda: get_config().code_version)
+    priority: int = 0
+
+    def __post_init__(self) -> None:
+        if type(self.priority) is not int:
+            raise TypeError(f"priority must be an int, got {self.priority!r}")

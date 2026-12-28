@@ -12,8 +12,9 @@ room for. A stopped batch is one that was handed out and did not finish. Its
 working folder is named for its specs in order, so it is continued only when
 it goes out alone.
 
-The highest priority goes first, stopped or not. Asking again for a spec with
-a higher one lifts it, and all it waits for, and changes nothing else about it.
+The highest priority goes first, stopped or not: the launch's, then the spec's
+own. Asking again for a spec with a higher launch priority lifts it, and all it
+waits for, and changes nothing else about it.
 """
 
 from __future__ import annotations
@@ -29,7 +30,7 @@ from collections import Counter, OrderedDict
 from collections.abc import Generator, Iterable, Iterator
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
-from heapq import merge
+from heapq import heappop, heappush, merge
 from itertools import chain, islice
 from pathlib import Path
 from secrets import token_urlsafe
@@ -92,6 +93,10 @@ _HELD_CHECK_INTERVAL_S = 30.0
 _SLOT_WAIT_S = 60.0
 
 type _ToScript = ResultMessage | GaveUpMessage | WarningMessage | ErrorMessage
+# The launch's priority and the spec's own, negated: the least goes first.
+type _Rank = tuple[int, int]
+# A queue of unstarted specs of one rank, after its rank and when it opened.
+type _Entry = tuple[_Rank, int, OrderedDict[str, None]]
 
 
 @dataclass(eq=False, slots=True)
@@ -122,9 +127,10 @@ class _Script:
 
 @dataclass(eq=False, slots=True)
 class _Placed:
-    """How the specs of one group run."""
+    """How the specs of one group run, each with its own priority."""
 
     plan: _Plan
+    specs: dict[str, int]
     class_dir: Path
     process: ProcessSettings
     pools: dict[str, Batch]
@@ -174,13 +180,16 @@ class Manager:
     # runs as that script placed it.
     placed: dict[str, _Placed] = field(default_factory=dict)
     asked_by: dict[str, list[_Script]] = field(default_factory=dict)
-    # The specs nobody has started that wait for nothing, in the order they
-    # became ready: by pool, then priority, then batch name, then plan. Ordered
-    # dicts, because a dict that is emptied from the front takes ever longer to
-    # give its first key.
+    # The specs nobody has started that wait for nothing, by pool, launch
+    # priority, batch name, then plan and spec priority. Ordered dicts, because
+    # a dict emptied from the front takes ever longer to give its first key.
     unstarted: dict[
-        str, dict[int, OrderedDict[str, dict[_Plan, OrderedDict[str, None]]]]
+        str, dict[int, dict[str, dict[tuple[_Plan, int], OrderedDict[str, None]]]]
     ] = field(default_factory=dict)
+    # The same queues as heaps, one per throttle, so that a full one is skipped
+    # at once. One that was emptied stays until it comes up or the pool is sized.
+    leads: dict[str, dict[Throttle | None, list[_Entry]]] = field(default_factory=dict)
+    tickets: int = 0
     # The stopped batches, oldest first, and the one each of their specs is in.
     stopped: list[_Stopped] = field(default_factory=list)
     stopped_in: dict[str, _Stopped] = field(default_factory=dict)
@@ -344,9 +353,7 @@ class Manager:
         holds = {key: plan.holds(listed.lines[key]) for key in values}
         new: dict[Path, list[str]] = {}
         for group in message.groups:
-            placed = _Placed(
-                listed, group.class_dir, group.process, group.pools, group.throttle
-            )
+            placed = _Placed(listed, **dict(group))
             for spec in group.specs:
                 holds[spec] = []
                 if spec in self.gave_up:
@@ -418,9 +425,14 @@ class Manager:
         placed = self.placed[spec]
         for pool, batch in placed.pools.items():
             levels = self.unstarted.setdefault(pool, {})
-            batches = levels.setdefault(self.dag.nodes[spec].priority, OrderedDict())
+            batches = levels.setdefault(self.dag.nodes[spec].priority, {})
             plans = batches.setdefault(batch.batch, {})
-            plans.setdefault(placed.plan, OrderedDict())[spec] = None
+            queue = plans.setdefault((placed.plan, placed.specs[spec]), OrderedDict())
+            if not queue:
+                heap = self.leads.setdefault(pool, {}).setdefault(placed.throttle, [])
+                self.tickets += 1
+                heappush(heap, (self._rank(spec), self.tickets, queue))
+            queue[spec] = None
 
     def _queue_ready(self) -> None:
         """Queue the specs that have nothing left to wait for.
@@ -442,15 +454,16 @@ class Manager:
         """Take ``spec`` out of the queue; return whether it was there."""
         placed = self.placed[spec]
         queued = False
+        key = placed.plan, placed.specs[spec]
         for pool, batch in placed.pools.items():
             for batches in self.unstarted.get(pool, {}).values():
                 plans = batches.get(batch.batch, {})
-                queue = plans.get(placed.plan, {})
+                queue = plans.get(key, {})
                 if spec in queue:
                     queued = True
                     del queue[spec]
                     if not queue:
-                        del plans[placed.plan]
+                        del plans[key]
                     if not plans:
                         del batches[batch.batch]
         return queued
@@ -837,21 +850,32 @@ class Manager:
         for lease in self.leases.values():
             if lease.throttle is not None:
                 running[lease.throttle.name] += len(lease.specs)
-        levels = sorted(self.unstarted.get(pool, {}).items(), reverse=True)
-        unstarted = (
-            (priority, next(iter(queue)), len(queue), 1)
-            for priority, batches in levels
-            for plans in batches.values()
-            for queue in plans.values()
-        )
+        heaps = self.leads.get(pool, {})
+        if soon:
+            # All may be needed, not only the first. Sorted, each is still a heap.
+            for throttle, heap in list(heaps.items()):
+                heap[:] = sorted(entry for entry in heap if entry[-1])
+                if not heap:
+                    del heaps[throttle]
+
+        def queues(throttle: Throttle | None, heap: list[_Entry]) -> Iterator[_Entry]:
+            while heap and not heap[0][-1]:
+                heappop(heap)
+            for entry in heap:
+                if throttle and running[throttle.name] >= throttle.max_running:
+                    return
+                yield entry
+
+        # Of equals, the unstarted go first.
         stopped = (
-            (self._priority(batch), batch.specs[0], len(batch.specs), len(batch.specs))
-            for batch in self._startable(pool)
+            (self._stopped_rank(batch), ticket, batch.specs)
+            for ticket, batch in enumerate(self._startable(pool), self.tickets + 1)
             if soon or batch.why is None
         )
-        # Of equals, the unstarted go first.
-        waiting = merge(unstarted, stopped, key=lambda item: -item[0])
-        for _, first, count, least in waiting:
+        unstarted = (queues(t, h) for t, h in heaps.items())
+        for _, _, specs in merge(*unstarted, stopped):
+            first, count = next(iter(specs)), len(specs)
+            least = count if first in self.stopped_in else 1
             placed = self.placed[first]
             cap = placed.pools[pool].cap
             if (throttle := placed.throttle) is not None:
@@ -862,9 +886,12 @@ class Manager:
                 running[throttle.name] += count
             yield first, cap, count
 
-    def _priority(self, stopped: _Stopped) -> int:
+    def _rank(self, spec: str) -> _Rank:
+        return -self.dag.nodes[spec].priority, -self.placed[spec].specs[spec]
+
+    def _stopped_rank(self, stopped: _Stopped) -> _Rank:
         """That of its most urgent spec."""
-        return max(self.dag.nodes[spec].priority for spec in stopped.specs)
+        return min(map(self._rank, stopped.specs))
 
     def _startable(self, pool: str) -> list[_Stopped]:
         """The stopped batches that only wait for a worker of ``pool``.
@@ -880,7 +907,7 @@ class Manager:
             and pool in self.placed[stopped.specs[0]].pools
             and not any(map(self.dag.waits, stopped.specs))
         ]
-        return sorted(startable, key=self._priority, reverse=True)
+        return sorted(startable, key=self._stopped_rank)
 
     def _fill(self, pool: str, lead: str, cap: int) -> list[str]:
         """Take up to ``cap`` specs that run as ``lead`` does, for a worker of ``pool``.
@@ -895,9 +922,10 @@ class Manager:
         listed, batch = placed.plan, placed.pools[pool]
         specs: list[str] = []
         if lead not in self.stopped_in:
-            # Lower priorities of its batch fill what room is left.
+            key = listed, placed.specs[lead]
+            # Lower launch priorities of its batch fill what room is left.
             levels = sorted(self.unstarted.get(pool, {}).items(), reverse=True)
-            queues = (b.get(batch.batch, {}).get(listed, ()) for _, b in levels)
+            queues = (b.get(batch.batch, {}).get(key, ()) for _, b in levels)
             specs = list(islice(chain.from_iterable(queues), cap))
 
         def joins(spec: str) -> bool:
@@ -925,10 +953,7 @@ class Manager:
                     len(specs) < cap and stopped not in used
                 ):
                     room = cap - len(specs)
-                    specs += sorted(
-                        filter(joins, stopped.specs),
-                        key=lambda spec: -self.dag.nodes[spec].priority,
-                    )[:room]
+                    specs += sorted(filter(joins, stopped.specs), key=self._rank)[:room]
                     used.append(stopped)
         taken = set(specs)
         for stopped in used:
@@ -954,7 +979,7 @@ class Manager:
                 self.outbox.append((script, WarningMessage(reason=reason)))
         if len(specs) < cap:
             levels = self.unstarted.get(pool, {}).values()
-            for other in chain.from_iterable(b.get(batch.batch, {}) for b in levels):
+            for other, _ in chain.from_iterable(b.get(batch.batch, {}) for b in levels):
                 plans = frozenset({listed.launch.plan, other.launch.plan})
                 if other is not listed and (placed.class_dir, plans) not in self.warned:
                     self.warned.add((placed.class_dir, plans))
