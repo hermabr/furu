@@ -95,6 +95,8 @@ def worker_loop(url: str, *, ask: Callable[[], None] | None = None) -> bool:
                         started = time.monotonic()
                         if job.share is not None:
                             assert ask is not None
+                            # An earlier job's child may still use the GPUs.
+                            child_slot.close()
                             ask()
                         if own_output:
                             if job.execution_log != execution_log:

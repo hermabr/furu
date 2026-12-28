@@ -2435,14 +2435,15 @@ def test_a_worker_finishes_all_its_jobs_before_it_looks_for_the_next_manager(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     address = tmp_path / "address.json"
-    address.write_text(json.dumps({"url": "ws://manager"}))
+    address.write_text(json.dumps({"url": "ws://first"}))
     finish, all_done = threading.Event(), threading.Event()
     running = 0
-    seen: list[int] = []
+    seen: list[tuple[str, int]] = []
 
     def loop(url: str, *, ask: Callable[[], None]) -> bool:
         nonlocal running
-        seen.append(running)
+        seen.append((url.split("/")[2], running))
+        address.write_text(json.dumps({"url": "ws://next"}))
         if len(seen) <= 2:  # a job that shares the worker
             running += 1
             ask()
@@ -2459,7 +2460,7 @@ def test_a_worker_finishes_all_its_jobs_before_it_looks_for_the_next_manager(
     threading.Thread(target=_cli.main, args=(address, "slurm:abc/100_0")).start()
 
     assert all_done.wait(timeout=10)
-    assert seen == [0, 1, 2, 0]
+    assert seen == [("first", 0), ("first", 1), ("first", 2), ("next", 0)]
 
 
 @pytest.mark.parametrize("pool", ["slurm:abc", "local:abc"])
@@ -2510,6 +2511,27 @@ def test_worker_loop_does_not_swallow_keyboard_interrupt(
             worker_loop(f"{server.server_url}/workers/gpu/test-worker")
 
         assert server.results == []
+
+
+def test_a_worker_ends_its_warm_child_before_it_asks_for_a_job_beside_another(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    did: list[str] = []
+
+    def run(self: ChildSlot, job: Job, *, cancelled: threading.Event) -> JobResult:
+        did.append("run")
+        return JobCompletedResult()
+
+    monkeypatch.setattr(ChildSlot, "run", run)
+    monkeypatch.setattr(ChildSlot, "close", lambda self: did.append("close"))
+    whole = _job(RunLeaf(value=1))
+    shared = _job(RunLeaf(value=2)).model_copy(update={"share": Worker()})
+
+    with _scripted_worker_server([whole, shared]) as server:
+        url = f"{server.server_url}/workers/slurm:abc/100_0"
+        assert not worker_loop(url, ask=lambda: did.append("ask"))
+
+    assert did == ["run", "close", "ask", "run", "close"]
 
 
 def test_worker_loop_cancel_kills_running_job(tmp_path: Path) -> None:
