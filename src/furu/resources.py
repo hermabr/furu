@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import glob
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -17,6 +17,22 @@ class Worker:
     gpus: int = 0
     memory_gib: int = 0
     labels: tuple[str, ...] = ()
+
+    def fits(self, job: Worker) -> bool:
+        """Whether there is enough here of all that ``job`` has any of."""
+        return (
+            job.cpus <= self.cpus
+            and (job.gpus == 0 or job.gpus <= self.gpus)
+            and (job.memory_gib == 0 or job.memory_gib <= self.memory_gib)
+        )
+
+    def __sub__(self, job: Worker) -> Worker:
+        return replace(
+            self,
+            cpus=self.cpus - job.cpus,
+            gpus=self.gpus - job.gpus,
+            memory_gib=self.memory_gib - job.memory_gib,
+        )
 
     @classmethod
     def here(cls) -> Worker:

@@ -36,6 +36,7 @@ from furu.provenance import (
     SubmitContext,
     SubmitProvenance,
 )
+from furu.resources import Worker
 from furu.snapshot import CodeLocation
 from furu.storage._layout import list_names
 from furu.testing import override_config
@@ -322,6 +323,52 @@ def test_kill_takes_down_what_the_job_forked(
         with suppress(ProcessLookupError):
             os.kill(helper, signal.SIGKILL)
         job.join()
+
+
+# What it starts is out of reach of a kill of its own process group, and is
+# killed when it is asked to stop.
+_FAKE_SRUN = f"""#!{sys.executable}
+import os, signal, subprocess, sys
+command = [arg for arg in sys.argv[1:] if not arg.startswith("--")]
+step = subprocess.Popen(sys.argv[sys.argv.index(command[0]):], start_new_session=True)
+signal.signal(signal.SIGTERM, lambda *_: os.killpg(step.pid, signal.SIGKILL))
+sys.exit(step.wait() and 137)
+"""
+
+
+def test_a_job_with_a_share_runs_in_a_step_that_ends_with_it(
+    child_slot: ChildSlot, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    srun = tmp_path / "bin" / "srun"
+    srun.parent.mkdir()
+    srun.write_text(_FAKE_SRUN)
+    srun.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{srun.parent}:{os.environ['PATH']}")
+
+    def run(obj: Spec) -> JobResult:
+        job = _job([obj]).model_copy(update={"share": Worker(memory_gib=1)})
+        return child_slot.run(job, cancelled=threading.Event())
+
+    leaf = SubprocessEnvLeaf(variable_name="FURU_TEST_VARIABLE", variable_value="x")
+    assert isinstance(run(leaf), JobCompletedResult)
+    # Its share of the worker is free for other jobs.
+    assert child_slot._child is None and not _alive(_pid_and_value(leaf)[0])
+
+    pid_file = tmp_path / "helper.pid"
+    forking = SubprocessForkingLeaf(pid_file=str(pid_file))
+    results: list[JobResult] = []
+    job = threading.Thread(target=lambda: results.append(run(forking)))
+    job.start()
+    deadline = time.monotonic() + 10
+    while not pid_file.exists() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    child_slot.kill()
+    job.join(timeout=10)
+    (result,) = results
+    assert isinstance(result, JobFailedResult)
+    assert result.error.endswith("subprocess died: exited with code 137")
+    (left,) = list_names(attempt_parent([forking]))
+    assert left.startswith("free__")
 
 
 def test_subprocess_blocked_dependency_is_relayed(child_slot: ChildSlot) -> None:

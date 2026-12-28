@@ -3,7 +3,7 @@ from __future__ import annotations
 import dataclasses
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, ClassVar
 
 from furu.resources import Worker
 from furu.utils import _hash_dict_deterministically
@@ -20,6 +20,7 @@ class LocalThreadWorkerBackend:
     max_workers: int = 1
     worker: Worker = field(default_factory=Worker.here)
     accepts: Callable[[Spec], bool] | None = None
+    job_sizes: ClassVar[tuple[Worker, ...]] = ()
 
     @property
     def pool_key(self) -> str:
@@ -28,4 +29,4 @@ class LocalThreadWorkerBackend:
         )
 
     def pool(self) -> LocalPool:
-        return LocalPool(max_workers=self.max_workers)
+        return LocalPool(max_workers=self.max_workers, worker=self.worker)

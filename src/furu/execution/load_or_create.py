@@ -397,7 +397,7 @@ def _load_or_create_local(objs: list[Spec], *, load: bool) -> list[object]:
 def _run_in_process(dag: Dag, running: Sequence[Spec], launch_plan: Path) -> None:
     """Create ``running``, the specs of ``dag``, which ``launch_plan`` lists."""
     here = Worker.here()
-    firsts: dict[tuple[Worker, str], Spec] = {}
+    firsts: dict[str, Spec] = {}
     specs: dict[str, Spec] = {}
     # The plan file that lists each spec, and the batch it joins here.
     plans: dict[str, Path] = {}

@@ -25,24 +25,22 @@ def is_batched(cls: type) -> bool:
     return isinstance(getattr(cls, "_furu_create_hook", None), _BatchedHook)
 
 
-def batch_of(
-    obj: Spec, worker: Worker, firsts: dict[tuple[Worker, str], Spec]
-) -> tuple[str, int]:
+def batch_of(obj: Spec, worker: Worker, firsts: dict[str, Spec]) -> tuple[str, int]:
     """The batch ``obj`` joins on ``worker``, by name, and how many specs it may hold.
 
     The name is the class, the batch key written as a field is in a plan
-    line, and the cap, so two launches give the same batch the same name. A
-    key that a field could not hold is refused. A spec without
+    line, the cap and the worker, so two launches give the same batch the same
+    name. A key that a field could not hold is refused. A spec without
     ``@furu.batched`` runs alone: a batch of one, named for its throttle too,
     so that specs with a full one do not hold up the rest of the class.
 
     A batch is one create() call in one process that publishes one folder,
     so two specs with one batch key and different Metadata stop the launch.
-    ``firsts`` holds the first spec seen in each batch on each worker.
+    ``firsts`` holds the first spec seen in each batch.
     """
     hook = getattr(type(obj), "_furu_create_hook", None)
     if not isinstance(hook, _BatchedHook):
-        return f"{obj._stored_name}:{obj._metadata.throttle}", 1
+        return f"{obj._stored_name}:{obj._metadata.throttle}:{worker}", 1
     key, cap = hook.batch_fn(obj, worker)
     if type(cap) is not int or cap < 1:
         raise TypeError(
@@ -50,8 +48,8 @@ def batch_of(
             f"got {cap!r} on {worker}"
         )
     written = _stable_json_dump(to_json(key, object, (), set()))
-    name = f"{obj._stored_name}:{written}:{cap}"
-    first = firsts.setdefault((worker, name), obj)
+    name = f"{obj._stored_name}:{written}:{cap}:{worker}"
+    first = firsts.setdefault(name, obj)
     if differs := [
         f"{f.name} ({getattr(first._metadata, f.name)!r} and "
         f"{getattr(obj._metadata, f.name)!r})"

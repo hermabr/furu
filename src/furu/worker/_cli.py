@@ -1,7 +1,12 @@
-"""A Slurm worker: ``python -m furu.worker._cli <address.json> <pool>/<worker>``."""
+"""A Slurm worker: ``python -m furu.worker._cli <address.json> <pool>/<worker>``.
+
+It ends once no thread is left: one asks for jobs, and each job that shares the
+worker keeps the thread that got it.
+"""
 
 import json
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -20,7 +25,8 @@ def main(address: Path, name: str) -> None:
     while True:
         try:
             url = json.loads(address.read_text(encoding="utf-8"))["url"]
-            if not worker_loop(f"{url}/workers/{name}"):
+            ask = threading.Thread(target=main, args=(address, name)).start
+            if not worker_loop(f"{url}/workers/{name}", ask=ask):
                 return
             deadline = time.monotonic() + _FIND_MANAGER_S
         except (OSError, json.JSONDecodeError, InvalidHandshake):  # not up yet

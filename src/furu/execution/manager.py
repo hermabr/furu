@@ -44,6 +44,7 @@ from websockets.sync.server import ServerConnection, basic_auth, serve
 from furu import plan
 from furu.dag import Dag
 from furu.logging import _group_label, get_logger
+from furu.resources import Worker
 from furu.slurm_workers import SlurmWorkers
 from furu.spec_metadata import Throttle
 from furu.storage import attempt_lock
@@ -158,6 +159,7 @@ class _Lease:
     specs: list[str]
     job: Job
     pool: str
+    worker: str
     throttle: Throttle | None
     started: float
 
@@ -186,9 +188,12 @@ class Manager:
     unstarted: dict[
         str, dict[int, dict[str, dict[tuple[_Plan, int], OrderedDict[str, None]]]]
     ] = field(default_factory=dict)
-    # The same queues as heaps, one per throttle, so that a full one is skipped
-    # at once. One that was emptied stays until it comes up or the pool is sized.
-    leads: dict[str, dict[Throttle | None, list[_Entry]]] = field(default_factory=dict)
+    # The same queues as heaps, one per throttle and share of a worker, so that
+    # what a full throttle or worker has no room for is skipped at once. One that
+    # was emptied stays until it comes up or the pool is sized.
+    leads: dict[str, dict[tuple[Throttle | None, Worker | None], list[_Entry]]] = field(
+        default_factory=dict
+    )
     tickets: int = 0
     # The stopped batches, oldest first, and the one each of their specs is in.
     stopped: list[_Stopped] = field(default_factory=list)
@@ -200,7 +205,7 @@ class Manager:
     # The throttles, by name, of jobs that ended before their min_seconds, and
     # until when each still counts as running.
     cooling: list[tuple[str, float]] = field(default_factory=list)
-    # The workers that wait for a job, longest first: their pool and since when.
+    # The workers that have no job, longest first: their pool and since when.
     # And what the script that last asked for each pool asked of its workers:
     # a pool is started when it is first asked for.
     idle: dict[ServerConnection, tuple[str, float]] = field(default_factory=dict)
@@ -429,7 +434,8 @@ class Manager:
             plans = batches.setdefault(batch.batch, {})
             queue = plans.setdefault((placed.plan, placed.specs[spec]), OrderedDict())
             if not queue:
-                heap = self.leads.setdefault(pool, {}).setdefault(placed.throttle, [])
+                heaps = self.leads.setdefault(pool, {})
+                heap = heaps.setdefault((placed.throttle, batch.share), [])
                 self.tickets += 1
                 heappush(heap, (self._rank(spec), self.tickets, queue))
             queue[spec] = None
@@ -651,7 +657,7 @@ class Manager:
             log = self.slurm.log(worker)
             self.slurm.connected(pool, worker)
         logger.debug("worker connected · %s", worker)
-        while (lease := self._lease(connection, pool=pool)) is not None:
+        while (lease := self._lease(connection, pool=pool, worker=worker)) is not None:
             job = lease.job
             logger.info(
                 "leased %s to %s", job.label, worker, extra={"path": job.folder}
@@ -672,6 +678,8 @@ class Manager:
                 self._finish(lease, result)
                 self.lock.notify_all()
             self._flush()
+            if job.share is not None:
+                return  # its worker asks on another connection
 
     def _finish(self, lease: _Lease, result: JobResult) -> None:
         """Apply how a job ended, and tell the scripts that asked for its specs.
@@ -706,7 +714,9 @@ class Manager:
             message = ResultMessage(object_ids=specs, result=result, seconds=seconds)
             self.outbox.append((script, message))
 
-    def _lease(self, connection: ServerConnection, *, pool: str) -> _Lease | None:
+    def _lease(
+        self, connection: ServerConnection, *, pool: str, worker: str
+    ) -> _Lease | None:
         while True:
             if self.stopping or connection.state is not State.OPEN:
                 return None
@@ -717,10 +727,11 @@ class Manager:
             with self.lock:
                 if self.stopping or connection.state is not State.OPEN:
                     return None
-                self.idle.setdefault(connection, (pool, time.monotonic()))
-                lease = self._hand_out(connection, pool)
+                if worker not in self._busy(pool):
+                    self.idle.setdefault(connection, (pool, time.monotonic()))
+                lease = self._hand_out(connection, pool, worker)
                 if lease is not None:
-                    del self.idle[connection]
+                    self.idle.pop(connection, None)
                 elif (left := self._idle_left(connection, pool)) <= 0:
                     return None  # closes the connection, so the worker exits
                 else:
@@ -770,27 +781,48 @@ class Manager:
             self.lock.notify_all()
         return True
 
-    def _hand_out(self, connection: ServerConnection, pool: str) -> _Lease | None:
-        """Give a worker of ``pool`` its next job, if there is one for it.
+    def _busy(self, pool: str) -> dict[str, Worker]:
+        """What is left of each worker of ``pool`` that has a job."""
+        left: dict[str, Worker] = {}
+        for lease in self.leases.values():
+            if lease.pool == pool:
+                whole = self.last_asked[pool].worker
+                room = left.get(lease.worker, whole)
+                left[lease.worker] = room - (lease.job.share or whole)
+        return left
+
+    def _hand_out(
+        self, connection: ServerConnection, pool: str, worker: str
+    ) -> _Lease | None:
+        """Give ``worker``, one of ``pool``, its next job, if there is one for it.
 
         The highest priority goes first. Of equals, unstarted specs do, in the
-        order they became ready, and then stopped batches.
+        order they became ready, and then stopped batches. If the first does not
+        fit beside the worker's other jobs, its share is kept for it, and only
+        jobs that fit in the rest go ahead of it.
         """
         # Workers of an earlier manager can come on top of those this one started.
-        busy = sum(lease.pool == pool for lease in self.leases.values())
+        busy = self._busy(pool)
         asked = self.asked(pool)
         if asked and all(
-            isinstance(a, SlurmPool) and busy >= a.max_workers for a in asked
+            isinstance(a, SlurmPool) and len({*busy, worker}) > a.max_workers
+            for a in asked
         ):
             return None
-        for lead, cap, _ in self._starts(pool):
-            throttle = self.placed[lead].throttle
-            specs = self._fill(pool, lead, cap)
-            lease = self.leases[connection] = _Lease(
-                specs, self._job(specs), pool, throttle, time.monotonic()
-            )
-            return lease
-        return None
+        whole = self.last_asked[pool].worker
+        room = busy.get(worker, whole)
+        start = next(self._starts(pool), None)
+        if start is not None and not room.fits(share := start[-1]):
+            start = next(self._starts(pool, within=room - share), None)
+        if start is None:
+            return None
+        lead, cap, _, _ = start
+        throttle = self.placed[lead].throttle
+        specs = self._fill(pool, lead, cap)
+        lease = self.leases[connection] = _Lease(
+            specs, self._job(specs, pool), pool, worker, throttle, time.monotonic()
+        )
+        return lease
 
     def _idle_left(self, connection: ServerConnection, pool: str) -> float:
         """How many seconds an idle worker of ``pool`` still waits for a job.
@@ -799,11 +831,13 @@ class Manager:
         waits the longest that a script with that many workers asks: of 20 idle
         workers, where one script has 10 wait 100 s and another has 20 wait
         50 s, 10 leave after 50 s. With no script connected, the last to ask
-        counts. A local pool's threads always stay.
+        counts. A local pool's threads always stay, and so does a worker that
+        has a job.
         """
+        if connection not in self.idle:
+            return math.inf
         idle = [worker for worker, (its, _) in self.idle.items() if its == pool]
-        busy = sum(lease.pool == pool for lease in self.leases.values())
-        rank = busy + len(idle) - idle.index(connection)
+        rank = len(self._busy(pool)) + len(idle) - idle.index(connection)
         waits = [
             a.idle_timeout_seconds if isinstance(a, SlurmPool) else math.inf
             for a in self.asked(pool) or [self.last_asked[pool]]
@@ -811,7 +845,7 @@ class Manager:
         ]
         return max(waits, default=0.0) + self.idle[connection][1] - time.monotonic()
 
-    def _job(self, specs: list[str]) -> Job:
+    def _job(self, specs: list[str], pool: str) -> Job:
         """The job that runs ``specs``: their lines and the lines their fields reach."""
         placed = self.placed[specs[0]]
         lines = placed.plan.lines
@@ -830,19 +864,24 @@ class Manager:
             lines=[lines[key] for key in reached],
             class_dir=placed.class_dir,
             process=placed.process,
+            share=placed.pools[pool].share,
             **dict(placed.plan.launch),
         )
 
     def _starts(
-        self, pool: str, *, soon: bool = False
-    ) -> Iterator[tuple[str, int, int]]:
-        """What ``pool`` can start, in order: a first spec, the job's cap, how many specs.
+        self, pool: str, *, soon: bool = False, within: Worker | None = None
+    ) -> Iterator[tuple[str, int, int, Worker]]:
+        """What ``pool`` can start, in order: a first spec, the job's cap, how many
+        specs, and what each job gets of its worker.
 
         A stopped batch waits until its throttle has room for all of it, as one
         that is cut starts over, unless its throttle never has that much. With
         ``soon``, also what a worker started now could be in time for: slots
         about to open, and stopped batches whose working folder is not free yet.
+        With ``within``, only what fits in it.
         """
+        whole = self.last_asked[pool].worker
+        within = within or whole
         now = time.monotonic()
         self.cooling = [(name, until) for name, until in self.cooling if until > now]
         ahead = _SLOT_WAIT_S if soon else 0.0
@@ -853,10 +892,10 @@ class Manager:
         heaps = self.leads.get(pool, {})
         if soon:
             # All may be needed, not only the first. Sorted, each is still a heap.
-            for throttle, heap in list(heaps.items()):
+            for key, heap in list(heaps.items()):
                 heap[:] = sorted(entry for entry in heap if entry[-1])
                 if not heap:
-                    del heaps[throttle]
+                    del heaps[key]
 
         def queues(throttle: Throttle | None, heap: list[_Entry]) -> Iterator[_Entry]:
             while heap and not heap[0][-1]:
@@ -870,21 +909,27 @@ class Manager:
         stopped = (
             (self._stopped_rank(batch), ticket, batch.specs)
             for ticket, batch in enumerate(self._startable(pool), self.tickets + 1)
-            if soon or batch.why is None
+            if (soon or batch.why is None)
+            and within.fits(self.placed[batch.specs[0]].pools[pool].share or whole)
         )
-        unstarted = (queues(t, h) for t, h in heaps.items())
+        unstarted = (
+            queues(throttle, heap)
+            for (throttle, share), heap in heaps.items()
+            if within.fits(share or whole)
+        )
         for _, _, specs in merge(*unstarted, stopped):
             first, count = next(iter(specs)), len(specs)
             least = count if first in self.stopped_in else 1
             placed = self.placed[first]
-            cap = placed.pools[pool].cap
+            batch = placed.pools[pool]
+            cap = batch.cap
             if (throttle := placed.throttle) is not None:
                 room = throttle.max_running - running[throttle.name]
                 if room < min(least, throttle.max_running):
                     continue
                 cap, count = min(cap, room), min(count, room)
                 running[throttle.name] += count
-            yield first, cap, count
+            yield first, cap, count, batch.share or whole
 
     def _rank(self, spec: str) -> _Rank:
         return -self.dag.nodes[spec].priority, -self.placed[spec].specs[spec]
@@ -1000,15 +1045,25 @@ class Manager:
             return [s.pools[pool] for s in self.scripts if pool in s.pools]
 
     def demand(self, pool: str) -> int:
-        """Workers ``pool`` should have: busy ones plus jobs it could start."""
+        """Workers ``pool`` should have: busy ones, and those that the jobs it
+        could start need on top, each put on the first worker it fits on."""
         with self.lock:
             max_workers = max((a.max_workers for a in self.asked(pool)), default=0)
-            workers = sum(lease.pool == pool for lease in self.leases.values())
-            for _, cap, count in self._starts(pool, soon=True):
-                if workers >= max_workers:
-                    break
-                workers += -(-count // cap)
-            return min(workers, max_workers)
+            whole = self.last_asked[pool].worker
+            rooms = list(self._busy(pool).values())
+            for _, cap, count, share in self._starts(pool, soon=True):
+                jobs, index = -(-count // cap), 0
+                while jobs:
+                    if index == len(rooms):
+                        if index >= max_workers:
+                            return max_workers
+                        rooms.append(whole)
+                    if rooms[index].fits(share):
+                        rooms[index] -= share
+                        jobs -= 1
+                    else:
+                        index += 1
+            return min(len(rooms), max_workers)
 
 
 def _peer(connection: ServerConnection) -> str:
