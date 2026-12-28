@@ -15,7 +15,7 @@ from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 from furu.config import _Config
 from furu.logging import _group_label
 from furu.snapshot import CodeLocation
-from furu.spec_metadata import Metadata, Reuse
+from furu.spec_metadata import Metadata, Reuse, Throttle
 from furu.storage._layout import attempt_parent_in, run_name
 
 
@@ -51,6 +51,8 @@ class Launch(_Message):
     # The stored names of the classes the launch asked about. A spec of
     # another class that a create() builds is checked where it is built.
     asked: frozenset[str] = frozenset()
+    # Of the jobs that wait for a worker, the highest goes first.
+    priority: int = 0
 
 
 class Job(Launch):
@@ -158,21 +160,17 @@ class Batch(_Message):
     step: tuple[str, ...] = ()
 
 
-class JobThrottle(_Message):
-    key: str
-    max_running: int
-
-
 class Group(_Message):
     """Specs that run the same way, which is said once for all of them."""
 
-    specs: list[str]
+    # Each with the priority in its Metadata.
+    specs: dict[str, int]
     class_dir: Path
     process: ProcessSettings
     # The pools that can run them, and the batch each joins there. A spec
     # that runs alone is a batch of one.
     pools: dict[str, Batch]
-    throttle: JobThrottle | None
+    throttle: Throttle | None
 
 
 class SubmitMessage(_Message):

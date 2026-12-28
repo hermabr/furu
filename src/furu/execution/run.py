@@ -37,7 +37,6 @@ from furu.worker.messages import (
     JobBlockedResult,
     JobCompletedResult,
     JobFailedResult,
-    JobThrottle,
     Launch,
     ProcessSettings,
     RerunMessage,
@@ -90,8 +89,8 @@ class Run:
     def place(self, objs: Sequence[Spec]) -> list[Group]:
         """Say how ``objs`` run, and wait for the ones that are new to this run.
 
-        Specs that run the same way are one group: the same class folder and
-        process, and on each pool that can run them the same batch.
+        Specs that run the same way are one group: the same class folder,
+        process and throttle, and on each pool that can run them the same batch.
         """
         groups: dict[tuple[object, ...], Group] = {}
         nowhere = []
@@ -110,11 +109,11 @@ class Run:
                 tuple(sorted(metadata.environment.items())),
                 metadata.required_environment_variables,
                 metadata.reuse,
+                metadata.throttle,
             )
             if (group := groups.get(how)) is None:
-                throttle = obj.throttle
                 group = groups[how] = Group(
-                    specs=[],
+                    specs={},
                     class_dir=obj._class_dir,
                     process=ProcessSettings.from_metadata(metadata),
                     pools={
@@ -123,13 +122,9 @@ class Run:
                         )
                         for key, name, cap, share in pools
                     },
-                    throttle=None
-                    if throttle is None
-                    else JobThrottle(
-                        key=obj._stored_name, max_running=throttle.max_running
-                    ),
+                    throttle=metadata.throttle,
                 )
-            group.specs.append(obj.object_id)
+            group.specs[obj.object_id] = metadata.priority
         if nowhere:
             workers = ", ".join(
                 str(backend.worker) for backend in self.backends.values()

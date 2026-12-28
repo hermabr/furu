@@ -115,23 +115,21 @@ def _recording(
             yield run, loaded
 
 
-@overload
-def _load_or_create[T](
-    tree: Creates[T], *, on: Sequence[WorkerBackend] | None = None, load: bool = True
-) -> T: ...
-@overload
 def _load_or_create(
-    tree: object, *, on: Sequence[WorkerBackend] | None = None, load: bool = True
-) -> Any: ...
-def _load_or_create(
-    tree: object, *, on: Sequence[WorkerBackend] | None = None, load: bool = True
+    tree: object,
+    *,
+    on: Sequence[WorkerBackend] | None = None,
+    priority: int | None = None,
+    load: bool = True,
 ) -> Any:
     # One launch: a large value that many of its specs hold is named once.
     with remembering():
         if on is not None:
             from furu.execution.run_on_workers import run_on_workers
 
-            run_on_workers(specs_in(tree), on)
+            run_on_workers(specs_in(tree), on, priority or 0)
+        elif priority is not None:
+            raise ValueError("priority= orders the jobs of worker pools; it needs on=")
         _require_uv()
         if isinstance(tree, Spec):
             tree.logger.debug(".create called for %s", tree)
@@ -191,7 +189,11 @@ def _ensure_group_result(objs: Sequence[Spec], *, token: str | None = None) -> N
 # pydantic models come back as dicts of their fields.
 @overload
 def create[T](
-    tree: Creates[T], /, *, on: Sequence[WorkerBackend] | None = None
+    tree: Creates[T],
+    /,
+    *,
+    on: Sequence[WorkerBackend] | None = None,
+    priority: int | None = None,
 ) -> T: ...
 @overload
 def create[T0, T1](
@@ -199,6 +201,7 @@ def create[T0, T1](
     /,
     *,
     on: Sequence[WorkerBackend] | None = None,
+    priority: int | None = None,
 ) -> tuple[T0, T1]: ...
 @overload
 def create[T0, T1, T2](
@@ -206,18 +209,31 @@ def create[T0, T1, T2](
     /,
     *,
     on: Sequence[WorkerBackend] | None = None,
+    priority: int | None = None,
 ) -> tuple[T0, T1, T2]: ...
 @overload
 def create[T](
-    tree: tuple[Creates[T], ...], /, *, on: Sequence[WorkerBackend] | None = None
+    tree: tuple[Creates[T], ...],
+    /,
+    *,
+    on: Sequence[WorkerBackend] | None = None,
+    priority: int | None = None,
 ) -> tuple[T, ...]: ...
 @overload
 def create[T](
-    tree: Sequence[Creates[T]], /, *, on: Sequence[WorkerBackend] | None = None
+    tree: Sequence[Creates[T]],
+    /,
+    *,
+    on: Sequence[WorkerBackend] | None = None,
+    priority: int | None = None,
 ) -> list[T]: ...
 @overload
 def create[K, T](
-    tree: Mapping[K, Creates[T]], /, *, on: Sequence[WorkerBackend] | None = None
+    tree: Mapping[K, Creates[T]],
+    /,
+    *,
+    on: Sequence[WorkerBackend] | None = None,
+    priority: int | None = None,
 ) -> dict[K, T]: ...
 @overload
 def create(
@@ -225,16 +241,35 @@ def create(
     /,
     *,
     on: Sequence[WorkerBackend] | None = None,
+    priority: int | None = None,
 ) -> dict[str, Any]: ...
 @overload
-def create(tree: object, /, *, on: Sequence[WorkerBackend] | None = None) -> Any: ...
-def create(tree: object, /, *, on: Sequence[WorkerBackend] | None = None) -> Any:
-    return _load_or_create(tree, on=on)
+def create(
+    tree: object,
+    /,
+    *,
+    on: Sequence[WorkerBackend] | None = None,
+    priority: int | None = None,
+) -> Any: ...
+def create(
+    tree: object,
+    /,
+    *,
+    on: Sequence[WorkerBackend] | None = None,
+    priority: int | None = None,
+) -> Any:
+    return _load_or_create(tree, on=on, priority=priority)
 
 
-def build(tree: object, /, *, on: Sequence[WorkerBackend] | None = None) -> None:
+def build(
+    tree: object,
+    /,
+    *,
+    on: Sequence[WorkerBackend] | None = None,
+    priority: int | None = None,
+) -> None:
     """Like create(), but leaves the results on disk instead of loading them."""
-    _load_or_create(tree, on=on, load=False)
+    _load_or_create(tree, on=on, priority=priority, load=False)
 
 
 @overload

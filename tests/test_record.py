@@ -33,6 +33,7 @@ class Train(Spec):
         return Metadata(
             environment={"OMP_NUM_THREADS": "1"},
             required_environment_variables=("HOME",),
+            priority=2,
         )
 
     @furu.batched(lambda spec, worker: (None, 100))
@@ -147,6 +148,7 @@ def test_a_launch_writes_what_its_runs_point_to_and_each_run_gets_a_line(
     assert line == {
         "run": table._artifact_hash,
         "storage": str(directories.objects),
+        "priority": 0,
         "version": "fixed",
         "launch": launch.stem,
         "metadata": metadata[plan.dump(default)],
@@ -166,6 +168,7 @@ def test_a_launch_writes_what_its_runs_point_to_and_each_run_gets_a_line(
     # A batch is one line, with a spec line per row.
     _, batch = _recorded(table.runs[0])
     assert batch["metadata"] == metadata[plan.dump(threads)]
+    assert batch["priority"] == 2
     assert sorted(batch["specs"], key=lambda spec: spec["fields"]["seed"]) == [
         {"spec": run.object_id, "fields": {"data": _ref(data), "seed": run.seed}}
         for run in table.runs

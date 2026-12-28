@@ -11,6 +11,10 @@ batches that fit whole, then as much of the oldest stopped batch as there is
 room for. A stopped batch is one that was handed out and did not finish. Its
 working folder is named for its specs in order, so it is continued only when
 it goes out alone.
+
+The highest priority goes first, stopped or not: the launch's, then the spec's
+own. Asking again for a spec with a higher launch priority lifts it, and all it
+waits for, and changes nothing else about it.
 """
 
 from __future__ import annotations
@@ -23,10 +27,11 @@ import threading
 import time
 import traceback
 from collections import Counter, OrderedDict
-from collections.abc import Callable, Generator, Iterator
+from collections.abc import Generator, Iterable, Iterator
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
-from itertools import islice
+from heapq import heappop, heappush, merge
+from itertools import chain, islice
 from pathlib import Path
 from secrets import token_urlsafe
 from typing import assert_never
@@ -40,6 +45,7 @@ from furu import plan
 from furu.dag import Dag
 from furu.logging import _group_label, get_logger
 from furu.slurm_workers import SlurmWorkers
+from furu.spec_metadata import Throttle
 from furu.storage import attempt_lock
 from furu.storage._layout import (
     attempt_parent_in,
@@ -58,7 +64,6 @@ from furu.worker.messages import (
     JobCompletedResult,
     JobFailedResult,
     JobResult,
-    JobThrottle,
     Launch,
     LocalPool,
     Pool,
@@ -83,7 +88,15 @@ _POOL_WAIT_S = 60.0
 # How often the working folder of a stopped batch is looked at again.
 _HELD_CHECK_INTERVAL_S = 30.0
 
+# A throttle's slot that opens this soon is worth a worker now: about as long as
+# an idle one waits. Later, the worker would leave before it had a job.
+_SLOT_WAIT_S = 60.0
+
 type _ToScript = ResultMessage | GaveUpMessage | WarningMessage | ErrorMessage
+# The launch's priority and the spec's own, negated: the least goes first.
+type _Rank = tuple[int, int]
+# A queue of unstarted specs of one rank, after its rank and when it opened.
+type _Entry = tuple[_Rank, int, OrderedDict[str, None]]
 
 
 @dataclass(eq=False, slots=True)
@@ -103,6 +116,9 @@ class _Script:
     # The plans it sent lines of, by file: its launch's, and one for each
     # process whose create() asked for specs.
     plans: dict[Path, _Plan] = field(default_factory=dict)
+    # How each spec that another script asked for first runs once this one
+    # answers for it.
+    placed: dict[str, _Placed] = field(default_factory=dict)
 
     def send(self, message: _ToScript) -> None:
         with suppress(ConnectionClosed):
@@ -111,13 +127,14 @@ class _Script:
 
 @dataclass(eq=False, slots=True)
 class _Placed:
-    """How the specs of one group run."""
+    """How the specs of one group run, each with its own priority."""
 
     plan: _Plan
+    specs: dict[str, int]
     class_dir: Path
     process: ProcessSettings
     pools: dict[str, Batch]
-    throttle: JobThrottle | None
+    throttle: Throttle | None
 
 
 @dataclass(eq=False, slots=True)
@@ -126,8 +143,8 @@ class _Stopped:
 
     # In the order the opened line of its working folder lists them.
     specs: list[str]
-    # The name of that folder.
-    run: str
+    # The folder that holds it.
+    folder: Path
     # Whether the script that answers for it has yet to say that it runs again.
     held: bool
     # When its working folder is next checked, and what the last check found:
@@ -143,7 +160,7 @@ class _Lease:
     pool: str
     worker: str
     slots: int
-    throttle: str | None
+    throttle: Throttle | None
     started: float
 
 
@@ -161,17 +178,20 @@ class Manager:
     # What every spec that is not finished waits for.
     dag: Dag = field(default_factory=Dag)
     # The specs that a connected script asked for and that are not finished,
-    # each under the plan that sent it first, and the scripts that asked. The
-    # first of them answers for the spec.
+    # and the scripts that asked. The first of them answers for the spec, which
+    # runs as that script placed it.
     placed: dict[str, _Placed] = field(default_factory=dict)
     asked_by: dict[str, list[_Script]] = field(default_factory=dict)
-    # The specs nobody has started that wait for nothing, in the order they
-    # became ready: by pool, then batch, then plan. Ordered dicts,
-    # because a dict that is emptied from the front takes ever longer to
-    # give its first key.
-    unstarted: dict[str, OrderedDict[Batch, dict[_Plan, OrderedDict[str, None]]]] = (
-        field(default_factory=dict)
-    )
+    # The specs nobody has started that wait for nothing, by pool, launch
+    # priority, batch, then plan and spec priority. Ordered dicts, because
+    # a dict emptied from the front takes ever longer to give its first key.
+    unstarted: dict[
+        str, dict[int, dict[Batch, dict[tuple[_Plan, int], OrderedDict[str, None]]]]
+    ] = field(default_factory=dict)
+    # The same queues as heaps, one per throttle, so that a full one is skipped
+    # at once. One that was emptied stays until it comes up or the pool is sized.
+    leads: dict[str, dict[Throttle | None, list[_Entry]]] = field(default_factory=dict)
+    tickets: int = 0
     # The stopped batches, oldest first, and the one each of their specs is in.
     stopped: list[_Stopped] = field(default_factory=list)
     stopped_in: dict[str, _Stopped] = field(default_factory=dict)
@@ -179,6 +199,9 @@ class Manager:
     # them does not run, until a script asks for them again.
     gave_up: set[str] = field(default_factory=set)
     leases: dict[ServerConnection, _Lease] = field(default_factory=dict)
+    # The throttles, by name, of jobs that ended before their min_seconds, and
+    # until when each still counts as running.
+    cooling: list[tuple[str, float]] = field(default_factory=list)
     # The connections that wait for a job, longest first: their pool, their
     # worker, which has one for each of its slots, and since when.
     # And what the script that last asked for each pool asked of its workers:
@@ -333,9 +356,7 @@ class Manager:
         holds = {key: plan.holds(listed.lines[key]) for key in values}
         new: dict[Path, list[str]] = {}
         for group in message.groups:
-            placed = _Placed(
-                listed, group.class_dir, group.process, group.pools, group.throttle
-            )
+            placed = _Placed(listed, **dict(group))
             for spec in group.specs:
                 holds[spec] = []
                 if spec in self.gave_up:
@@ -345,13 +366,15 @@ class Manager:
                 elif spec in self.placed:
                     if script not in self.asked_by[spec]:
                         self.asked_by[spec].append(script)
+                        script.placed[spec] = placed
                 else:
                     self.placed[spec], self.asked_by[spec] = placed, [script]
                     # Otherwise it still runs for a script that left.
                     if spec not in self.dag.nodes:
                         holds[spec] = plan.holds(listed.lines[spec])
                         new.setdefault(group.class_dir, []).append(spec)
-        self.dag.add(holds, values)
+        self.dag.add(holds, values, launch.priority)
+        self._lift(holds, launch.priority)
         for class_dir, specs in new.items():
             self._find_stopped(class_dir, specs)
         self._queue_ready()
@@ -370,7 +393,8 @@ class Manager:
         ]
         by_hash = {spec.rpartition(":")[2]: spec for spec in specs}
         for run in runs:
-            attempt = attempt_lock.current(attempt_parent_in(class_dir, run))
+            folder = attempt_parent_in(class_dir, run)
+            attempt = attempt_lock.current(folder)
             hashes = [
                 spec
                 for opened in (read_events(attempt)[:1] if attempt else ())
@@ -387,20 +411,31 @@ class Manager:
                     for one in batch
                     for spec in self.dag.waiting_for([one])
                 ):
-                    self._stop(batch, run, held=False)
+                    self._stop(batch, folder, held=False)
 
-    def _stop(self, specs: list[str], run: str, *, held: bool) -> None:
-        stopped = _Stopped(specs, run, held)
-        self.stopped.append(stopped)
+    def _stop(self, specs: list[str], folder: Path, *, held: bool) -> None:
+        """Hold ``specs`` as one stopped batch for each script that answers for some."""
+        batches: dict[_Script, _Stopped] = {}
         for spec in specs:
-            self.stopped_in[spec] = stopped
+            script = self.asked_by[spec][0]
+            if script not in batches:
+                batches[script] = _Stopped([], folder, held)
+            batches[script].specs.append(spec)
+            self.stopped_in[spec] = batches[script]
+        self.stopped += batches.values()
 
     def _queue(self, spec: str) -> None:
         placed = self.placed[spec]
         for pool, batch in placed.pools.items():
-            batches = self.unstarted.setdefault(pool, OrderedDict())
+            levels = self.unstarted.setdefault(pool, {})
+            batches = levels.setdefault(self.dag.nodes[spec].priority, {})
             plans = batches.setdefault(batch, {})
-            plans.setdefault(placed.plan, OrderedDict())[spec] = None
+            queue = plans.setdefault((placed.plan, placed.specs[spec]), OrderedDict())
+            if not queue:
+                heap = self.leads.setdefault(pool, {}).setdefault(placed.throttle, [])
+                self.tickets += 1
+                heappush(heap, (self._rank(spec), self.tickets, queue))
+            queue[spec] = None
 
     def _queue_ready(self) -> None:
         """Queue the specs that have nothing left to wait for.
@@ -412,17 +447,29 @@ class Manager:
                 self._queue(spec)
         self.dag.ready.clear()
 
-    def _unqueue(self, spec: str) -> None:
+    def _lift(self, specs: Iterable[str], priority: int) -> None:
+        """Give ``specs``, and all they wait for, at least ``priority``."""
+        for spec in self.dag.lift(specs, priority):
+            if spec in self.placed and self._unqueue(spec):
+                self._queue(spec)
+
+    def _unqueue(self, spec: str) -> bool:
+        """Take ``spec`` out of the queue; return whether it was there."""
         placed = self.placed[spec]
+        queued = False
+        key = placed.plan, placed.specs[spec]
         for pool, batch in placed.pools.items():
-            batches = self.unstarted.get(pool, {})
-            plans = batches.get(batch, {})
-            queue = plans.get(placed.plan, {})
-            queue.pop(spec, None)
-            if not queue:
-                plans.pop(placed.plan, None)
-            if not plans:
-                batches.pop(batch, None)
+            for batches in self.unstarted.get(pool, {}).values():
+                plans = batches.get(batch, {})
+                queue = plans.get(key, {})
+                if spec in queue:
+                    queued = True
+                    del queue[spec]
+                    if not queue:
+                        del plans[key]
+                    if not plans:
+                        del batches[batch]
+        return queued
 
     def _unstop(self, spec: str) -> None:
         if (stopped := self.stopped_in.pop(spec, None)) is not None:
@@ -435,6 +482,32 @@ class Manager:
         self._unstop(spec)
         self.gave_up.discard(spec)
         del self.placed[spec], self.asked_by[spec]
+
+    def _unask(self, script: _Script, specs: list[str]) -> list[str]:
+        """``script`` no longer wants ``specs``; return the ones that nobody does.
+
+        The next script that asked answers for the others it answered for.
+        """
+        unwanted = []
+        handed_over: dict[_Stopped, None] = {}
+        for spec in specs:
+            asked = self.asked_by[spec]
+            answered = asked[0] is script
+            asked.remove(script)
+            if not asked:
+                self._forget(spec)
+                unwanted.append(spec)
+            elif answered:
+                queued = self._unqueue(spec)
+                self.placed[spec] = asked[0].placed[spec]
+                if queued:
+                    self._queue(spec)
+                elif spec in self.stopped_in:
+                    handed_over[self.stopped_in[spec]] = None
+        for stopped in handed_over:
+            self.stopped.remove(stopped)
+            self._stop(stopped.specs, stopped.folder, held=False)
+        return unwanted
 
     def _start_pool(self, key: str, definition: Pool) -> None:
         logger.info("starting pool %s", key)
@@ -478,6 +551,7 @@ class Manager:
             try:
                 for spec in theirs:
                     self.dag.block(spec, message.after)
+                    self._lift(message.after, self.dag.nodes[spec].priority)
             except RuntimeError as exc:  # a dependency cycle
                 self.outbox.append((script, ErrorMessage(reason=str(exc))))
             for spec in theirs:
@@ -502,11 +576,8 @@ class Manager:
                 reply = message.model_copy(update={"specs": specs, "blocked": blocked})
                 self.outbox.append((asked, reply))
                 # It counts them as ended, so they no longer run for it.
-                for spec in blocked:
-                    self.asked_by[spec].remove(asked)
-                    if not self.asked_by[spec]:
-                        self._forget(spec)
-                        self.dag.complete(spec)
+                for spec in self._unask(asked, blocked):
+                    self.dag.complete(spec)
             self._queue_ready()
             self.lock.notify_all()
 
@@ -547,21 +618,12 @@ class Manager:
         when its create() finds it missing.
         """
         running = {spec for lease in self.leases.values() for spec in lease.specs}
-        dropped = 0
-        for spec, asked in list(self.asked_by.items()):
-            if script not in asked:
-                continue
-            answered = asked[0] is script
-            asked.remove(script)
-            if not asked:
-                self._forget(spec)
-                if spec not in running:
-                    self.dag.complete(spec)
-                    dropped += 1
-            elif answered and spec in self.stopped_in:
-                self.stopped_in[spec].held = False
+        theirs = [spec for spec, asked in self.asked_by.items() if script in asked]
+        dropped = [spec for spec in self._unask(script, theirs) if spec not in running]
+        for spec in dropped:
+            self.dag.complete(spec)
         self._queue_ready()
-        return dropped
+        return len(dropped)
 
     def notify(self, pool: str, message: WarningMessage | ErrorMessage) -> None:
         """Tell every script that uses ``pool``, e.g. that its workers fail."""
@@ -622,6 +684,9 @@ class Manager:
         Specs that did not complete are a stopped batch for each script that
         answers for some, held until it says whether they run again.
         """
+        if (throttle := lease.throttle) is not None:
+            until = lease.started + throttle.min_seconds
+            self.cooling += [(throttle.name, until)] * len(lease.specs)
         theirs = []
         for spec in lease.specs:
             if spec in self.placed:
@@ -639,9 +704,7 @@ class Manager:
             for spec in theirs:
                 self._unstop(spec)  # found on disk when its script came back
                 told.setdefault(self.asked_by[spec][0], []).append(spec)
-            run = run_name([spec.rpartition(":")[2] for spec in lease.specs])
-            for specs in told.values():
-                self._stop(specs, run, held=True)
+            self._stop(theirs, lease.job.folder, held=True)
         self._queue_ready()
         seconds = time.monotonic() - lease.started
         for script, specs in told.items():
@@ -668,7 +731,9 @@ class Manager:
                 elif (left := self._idle_left(pool, worker)) <= 0:
                     return None  # closes the connection, so the worker exits
                 else:
-                    self.lock.wait(timeout=min(_IDLE_CHECK_INTERVAL_S, left))
+                    # Nobody notifies when a throttle's min_seconds are over.
+                    opens = [until - time.monotonic() for _, until in self.cooling]
+                    self.lock.wait(timeout=min(_IDLE_CHECK_INTERVAL_S, left, *opens))
             self._flush()  # forming a batch can leave a warning
             if lease is not None:
                 return lease
@@ -683,31 +748,23 @@ class Manager:
         with self.lock:
             now = time.monotonic()
             due = []
-            for stopped in self.stopped:
-                placed = self.placed[stopped.specs[0]]
-                if (
-                    not stopped.held
-                    and now >= stopped.look_at
-                    and pool in placed.pools
-                    and not any(map(self.dag.waits, stopped.specs))
-                ):
+            for stopped in self._startable(pool):
+                if now >= stopped.look_at:
                     stopped.look_at = now + _HELD_CHECK_INTERVAL_S
-                    due.append(
-                        (stopped, attempt_parent_in(placed.class_dir, stopped.run))
-                    )
+                    due.append(stopped)
         if not due:
             return False
         whys: list[str | None] = []
-        for _, folder in due:
+        for stopped in due:
             try:
-                attempt_lock.free(folder)
+                attempt_lock.free(stopped.folder)
             except (attempt_lock.HeldError, OSError, subprocess.SubprocessError) as exc:
                 whys.append(str(exc))
             else:
                 whys.append(None)
         next_look = time.monotonic() + _HELD_CHECK_INTERVAL_S
         with self.lock:
-            for (stopped, _), why in zip(due, whys):
+            for stopped, why in zip(due, whys):
                 stopped.look_at = next_look
                 # Not if its specs finished or were given up on meanwhile.
                 if why is not None and why != stopped.why and stopped in self.stopped:
@@ -725,8 +782,8 @@ class Manager:
     ) -> _Lease | None:
         """Give a worker of ``pool`` its next job, if there is one for it.
 
-        Unstarted specs go first, in the order they became ready. A stopped
-        batch leads a job only when no unstarted spec can. A job that needs more
+        The highest priority goes first. Of equals, unstarted specs do, in the
+        order they became ready, and then stopped batches. A job that needs more
         slots than the worker has free is waited for: smaller ones that went
         ahead of it could keep it waiting forever.
         """
@@ -738,49 +795,23 @@ class Manager:
             for a in asked
         ):
             return None
-        throttled = self._throttled()
-        lead = next(
-            (
-                placed
-                for plans in self.unstarted.get(pool, {}).values()
-                for queue in plans.values()
-                if not throttled(placed := self.placed[next(iter(queue))])
-            ),
-            None,
-        )
-        unstarted: list[str] = []
-        if lead is not None:
-            batch = lead.pools[pool]
-            queue = self.unstarted[pool][batch][lead.plan]
-            unstarted = list(islice(queue, batch.cap))
-        else:
-            stopped = next(
-                self._startable(
-                    lambda spec: (
-                        pool in self.placed[spec].pools
-                        and not throttled(self.placed[spec])
-                    )
-                ),
-                None,
-            )
-            if stopped is None:
+        for lead, cap, _ in self._starts(pool):
+            placed = self.placed[lead]
+            batch = placed.pools[pool]
+            if busy[worker] + batch.slots > self.last_asked[pool].slots:
                 return None
-            lead = self.placed[stopped.specs[0]]
-        slots = lead.pools[pool].slots
-        if busy[worker] + slots > self.last_asked[pool].slots:
-            return None
-        specs = self._fill(unstarted, pool, lead)
-        throttle = self.placed[specs[0]].throttle
-        lease = self.leases[connection] = _Lease(
-            specs,
-            self._job(specs, lead.pools[pool].step),
-            pool,
-            worker,
-            slots,
-            None if throttle is None else throttle.key,
-            time.monotonic(),
-        )
-        return lease
+            specs = self._fill(pool, lead, cap)
+            lease = self.leases[connection] = _Lease(
+                specs,
+                self._job(specs, batch.step),
+                pool,
+                worker,
+                batch.slots,
+                placed.throttle,
+                time.monotonic(),
+            )
+            return lease
+        return None
 
     def _busy(self, pool: str) -> Counter[str]:
         """How many slots each worker of ``pool`` that runs a job has in use."""
@@ -840,49 +871,100 @@ class Manager:
             **dict(placed.plan.launch),
         )
 
-    def _throttled(self) -> Callable[[_Placed], bool]:
-        """Whether a spec's class already runs in as many jobs as its throttle allows.
+    def _starts(
+        self, pool: str, *, soon: bool = False
+    ) -> Iterator[tuple[str, int, int]]:
+        """What ``pool`` can start, in order: a first spec, the job's cap, how many specs.
 
-        Throttles count jobs across all scripts, so a running batch counts once.
+        A stopped batch waits until its throttle has room for all of it, as one
+        that is cut starts over, unless its throttle never has that much. With
+        ``soon``, also what a worker started now could be in time for: slots
+        about to open, and stopped batches whose working folder is not free yet.
         """
-        running = Counter(
-            lease.throttle for lease in self.leases.values() if lease.throttle
+        now = time.monotonic()
+        self.cooling = [(name, until) for name, until in self.cooling if until > now]
+        ahead = _SLOT_WAIT_S if soon else 0.0
+        running = Counter(name for name, until in self.cooling if until > now + ahead)
+        for lease in self.leases.values():
+            if lease.throttle is not None:
+                running[lease.throttle.name] += len(lease.specs)
+        heaps = self.leads.get(pool, {})
+        if soon:
+            # All may be needed, not only the first. Sorted, each is still a heap.
+            for throttle, heap in list(heaps.items()):
+                heap[:] = sorted(entry for entry in heap if entry[-1])
+                if not heap:
+                    del heaps[throttle]
+
+        def queues(throttle: Throttle | None, heap: list[_Entry]) -> Iterator[_Entry]:
+            while heap and not heap[0][-1]:
+                heappop(heap)
+            for entry in heap:
+                if throttle and running[throttle.name] >= throttle.max_running:
+                    return
+                yield entry
+
+        # Of equals, the unstarted go first.
+        stopped = (
+            (self._stopped_rank(batch), ticket, batch.specs)
+            for ticket, batch in enumerate(self._startable(pool), self.tickets + 1)
+            if soon or batch.why is None
         )
+        unstarted = (queues(t, h) for t, h in heaps.items())
+        for _, _, specs in merge(*unstarted, stopped):
+            first, count = next(iter(specs)), len(specs)
+            least = count if first in self.stopped_in else 1
+            placed = self.placed[first]
+            cap = placed.pools[pool].cap
+            if (throttle := placed.throttle) is not None:
+                room = throttle.max_running - running[throttle.name]
+                if room < min(least, throttle.max_running):
+                    continue
+                cap, count = min(cap, room), min(count, room)
+                running[throttle.name] += count
+            yield first, cap, count
 
-        def throttled(placed: _Placed) -> bool:
-            throttle = placed.throttle
-            return (
-                throttle is not None and running[throttle.key] >= throttle.max_running
-            )
+    def _rank(self, spec: str) -> _Rank:
+        return -self.dag.nodes[spec].priority, -self.placed[spec].specs[spec]
 
-        return throttled
+    def _stopped_rank(self, stopped: _Stopped) -> _Rank:
+        """That of its most urgent spec."""
+        return min(map(self._rank, stopped.specs))
 
-    def _startable(self, wanted: Callable[[str], bool]) -> Iterator[_Stopped]:
-        """The stopped batches that can go out now, oldest first.
+    def _startable(self, pool: str) -> list[_Stopped]:
+        """The stopped batches that only wait for a worker of ``pool``.
 
-        ``wanted`` says whether the caller has a use for a batch, given its
-        first spec. A batch whose working folder was not free to take when it
-        was last looked at waits: its worker is alive, or nothing says that it
-        is dead.
+        The highest priority first, then the oldest. One whose ``why`` is not
+        None can not go out yet: its working folder was not looked at, or was
+        not free to take.
         """
-        for stopped in list(self.stopped):
-            if (
-                stopped.why is None
-                and not stopped.held
-                and not any(map(self.dag.waits, stopped.specs))
-                and wanted(stopped.specs[0])
-            ):
-                yield stopped
+        startable = [
+            stopped
+            for stopped in self.stopped
+            if not stopped.held
+            and pool in self.placed[stopped.specs[0]].pools
+            and not any(map(self.dag.waits, stopped.specs))
+        ]
+        return sorted(startable, key=self._stopped_rank)
 
-    def _fill(self, specs: list[str], pool: str, placed: _Placed) -> list[str]:
-        """Make ``specs``, unstarted, the job of a worker of ``pool``, filled from stopped batches.
+    def _fill(self, pool: str, lead: str, cap: int) -> list[str]:
+        """Take up to ``cap`` specs that run as ``lead`` does, for a worker of ``pool``.
 
-        Those that fit whole go in first, then as much of the oldest as there
+        Unstarted ones go in first, unless ``lead`` is in a stopped batch. Then
+        the stopped batches that fit whole, then as much of the oldest as there
         is room for. The rest of a batch that was cut are unstarted specs
         again. A stopped batch that is not the whole job starts over in a new
         working folder, and its script is told where the old one is.
         """
+        placed = self.placed[lead]
         listed, batch = placed.plan, placed.pools[pool]
+        specs: list[str] = []
+        if lead not in self.stopped_in:
+            key = listed, placed.specs[lead]
+            # Lower launch priorities of its batch fill what room is left.
+            levels = sorted(self.unstarted.get(pool, {}).items(), reverse=True)
+            queues = (b.get(batch, {}).get(key, ()) for _, b in levels)
+            specs = list(islice(chain.from_iterable(queues), cap))
 
         def joins(spec: str) -> bool:
             other = self.placed[spec]
@@ -891,18 +973,25 @@ class Manager:
         for spec in specs:
             self._unqueue(spec)
         used: list[_Stopped] = []
-        if len(specs) < batch.cap:
-            startable = list(self._startable(joins))
+        if len(specs) < cap:
+            startable = [
+                stopped
+                for stopped in self._startable(pool)
+                if stopped.why is None and joins(stopped.specs[0])
+            ]
             for stopped in startable:
-                if len(specs) + len(stopped.specs) <= batch.cap and all(
+                if len(specs) + len(stopped.specs) <= cap and all(
                     map(joins, stopped.specs)
                 ):
                     specs += stopped.specs
                     used.append(stopped)
             for stopped in startable:
-                if len(specs) < batch.cap and stopped not in used:
-                    room = batch.cap - len(specs)
-                    specs += [spec for spec in stopped.specs if joins(spec)][:room]
+                # Room that a throttle leaves is not worth cutting one for.
+                if (cap == batch.cap or not specs) and (
+                    len(specs) < cap and stopped not in used
+                ):
+                    room = cap - len(specs)
+                    specs += sorted(filter(joins, stopped.specs), key=self._rank)[:room]
                     used.append(stopped)
         taken = set(specs)
         for stopped in used:
@@ -915,24 +1004,26 @@ class Manager:
         script = self.asked_by[specs[0]][0]
         label = _group_label(specs[0], len(specs))
         run = run_name([spec.rpartition(":")[2] for spec in specs])
+        folder = attempt_parent_in(placed.class_dir, run)
         for stopped in used:
-            if stopped.run != run:
+            if stopped.folder != folder:
                 reason = (
                     f"{label} starts in a new working folder: it holds specs of a "
                     "batch that stopped and is not that batch alone, so what the "
                     "batch had done is dropped. Its working folder stays in "
-                    f"attempts/: {attempt_parent_in(placed.class_dir, stopped.run)}"
+                    f"attempts/: {stopped.folder}"
                 )
                 logger.warning("%s", reason)
                 self.outbox.append((script, WarningMessage(reason=reason)))
-        if len(specs) < batch.cap:
-            for other in self.unstarted.get(pool, {}).get(batch, {}):
+        if len(specs) < cap:
+            levels = self.unstarted.get(pool, {}).values()
+            for other, _ in chain.from_iterable(b.get(batch, {}) for b in levels):
                 plans = frozenset({listed.launch.plan, other.launch.plan})
                 if other is not listed and (placed.class_dir, plans) not in self.warned:
                     self.warned.add((placed.class_dir, plans))
                     reason = (
                         f"{label} is a smaller batch than its worker can take "
-                        f"({batch.cap}), while unstarted specs with the same batch "
+                        f"({cap}), while unstarted specs with the same batch "
                         "key wait: a batch holds specs from one plan, and those "
                         f"are listed in {other.launch.plan}, not "
                         f"{listed.launch.plan}"
@@ -954,8 +1045,10 @@ class Manager:
             slots = self.last_asked[pool].slots
             # The free slots of each worker, with every job put where it first fits.
             free = [slots - used for used in self._busy(pool).values()]
-
-            def start(jobs: int, size: int) -> None:
+            for first, cap, count in self._starts(pool, soon=True):
+                if len(free) >= max_workers:
+                    break
+                jobs, size = -(-count // cap), self.placed[first].pools[pool].slots
                 for index, room in enumerate(free):
                     fit = min(jobs, room // size)
                     free[index] -= fit * size
@@ -965,29 +1058,6 @@ class Manager:
                 free.extend(
                     slots - size * min(each, left) for left in range(jobs, 0, -each)
                 )
-
-            running = Counter(
-                lease.throttle for lease in self.leases.values() if lease.throttle
-            )
-            for stopped in self.stopped:
-                batch = self.placed[stopped.specs[0]].pools.get(pool)
-                if (
-                    batch is not None
-                    and not stopped.held
-                    and not any(map(self.dag.waits, stopped.specs))
-                ):
-                    start(1, batch.slots)
-            for batch, plans in self.unstarted.get(pool, {}).items():
-                if len(free) >= max_workers:
-                    break
-                for queue in plans.values():
-                    placed = self.placed[next(iter(queue))]
-                    jobs = -(-len(queue) // batch.cap)
-                    if (throttle := placed.throttle) is not None:
-                        room = throttle.max_running - running[throttle.key]
-                        jobs = max(0, min(jobs, room))
-                        running[throttle.key] += jobs
-                    start(jobs, batch.slots)
             return min(len(free), max_workers)
 
 
