@@ -23,8 +23,9 @@ they saved one there, and it costs them no retry. A spec can opt out with
 `furu.Metadata(preemptible=False)`.
 
 To move up something that is already queued, or to protect it while it runs, ask for just
-that in a second script with a higher number. What it waits for moves up too. Local
-workers serve a single launch, so there it changes nothing. Without `on=` it is an error.
+that in a second script with a higher number. What it waits for moves up too, and both
+stay up when that script ends. Local workers serve a single launch, so there it changes
+nothing. Without `on=` it is an error.
 
 Within a launch, and between launches of equal priority, a spec can go before others:
 

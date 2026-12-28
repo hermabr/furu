@@ -160,6 +160,7 @@ class _Lease:
     pool: str
     worker: str
     throttle: Throttle | None
+    preemptible: bool
     started: float
     # Whether it was told to stop: for a more urgent job, or as nobody wants it.
     gives_way: bool = False
@@ -756,7 +757,9 @@ class Manager:
     def _wait(self, timeout: float = math.inf) -> None:
         """Wait, with the lock, until something changed or may have."""
         # Nobody notifies when a throttle's min_seconds are over.
-        opens = [until - time.monotonic() for _, until in self.cooling]
+        now = time.monotonic()
+        opens = [until - now for _, until in self.cooling]
+        self.cooling = [(name, until) for name, until in self.cooling if until > now]
         self.lock.wait(timeout=min(_IDLE_CHECK_INTERVAL_S, timeout, *opens))
 
     def _keep_making_room(self) -> None:
@@ -785,34 +788,34 @@ class Manager:
             for pool in self.last_asked
             for start in islice(self._starts(pool), 1)
         }
-        # Each worker's jobs, the least urgent last, and of those the newest.
-        jobs: dict[tuple[str, str], list[tuple[_Rank, float, _Lease]]]
-        jobs = {worker: [] for worker in self.workers.values()}
+        ranks: dict[_Lease, _Rank] = {}
         for lease in self.leases.values():
-            # One with a spec that no script wants now stays too: nobody would
-            # run it again.
-            placed = map(self.placed.get, lease.specs)
-            stays = not all(one and one.preemptible for one in placed)
-            rank = (-math.inf, 0) if stays else self._batch_rank(lease)
-            jobs.setdefault((lease.pool, lease.worker), []).append(
-                (rank, lease.started, lease)
-            )
-        for its in jobs.values():
-            its.sort(key=lambda job: job[:2])
+            # Only a job that one script answers for runs again as it was.
+            owners = {self.asked_by.get(spec, [None])[0] for spec in lease.specs}
+            stays = not lease.preemptible or None in owners or len(owners) > 1
+            ranks[lease] = (-math.inf, 0) if stays else self._batch_rank(lease)
+        # Each worker's jobs, the least urgent last, and of those the newest.
+        jobs: dict[tuple[str, str], list[_Lease]]
+        jobs = {worker: [] for worker in self.workers.values()}
+        for lease in sorted(ranks, key=lambda one: (ranks[one], one.started)):
+            jobs.setdefault((lease.pool, lease.worker), []).append(lease)
+        busy = {pool: self._busy(pool) for pool in nexts}
 
         for (urgent, _), first, *_ in sorted(nexts.values()):
-            ways = []
-            for (pool, _), its in jobs.items():
+            ways: list[list[_Lease]] = []
+            for (pool, worker), its in jobs.items():
                 if pool not in nexts or nexts[pool][1] != first:
+                    continue
+                if self._too_many(pool, worker, busy[pool]):
                     continue
                 room = whole = self.last_asked[pool].worker
                 share = self.placed[first].pools[pool].share or whole
                 stop = []
-                for job in its:
-                    left = room - (job[-1].job.share or whole)
+                for lease in its:
+                    left = room - (lease.job.share or whole)
                     # Only the launch's priority stops a job, never the spec's own.
-                    if job[0][0] > urgent and not left.fits(share):
-                        stop.append(job)
+                    if ranks[lease][0] > urgent and not left.fits(share):
+                        stop.append(lease)
                     else:
                         room = left
                 if room.fits(share):
@@ -821,12 +824,14 @@ class Manager:
                     ways.append(stop)
             if ways:
                 # The least urgent jobs, then the fewest, then the newest.
-                for *_, lease in max(ways, key=lambda s: (s[0][0], -len(s), s[0][1])):
+                for lease in max(
+                    ways, key=lambda s: (ranks[s[0]], -len(s), s[0].started)
+                ):
                     self._tell_to_stop(lease)
                     reason = f"{lease.job.label} is stopped for a more urgent job"
                     logger.info("%s, %s", reason, first)
-                    scripts = {self.asked_by[spec][0] for spec in lease.specs}
-                    self.outbox += [(s, WarningMessage(reason=reason)) for s in scripts]
+                    script = self.asked_by[lease.specs[0]][0]
+                    self.outbox.append((script, WarningMessage(reason=reason)))
                 return
 
     def _tell_to_stop(self, lease: _Lease) -> None:
@@ -887,6 +892,17 @@ class Manager:
                 left[lease.worker] = room - (lease.job.share or whole)
         return left
 
+    def _too_many(self, pool: str, worker: str, busy: dict[str, Worker]) -> bool:
+        """Whether no script asks ``pool`` for as many workers as ``worker`` makes.
+
+        Those of an earlier manager can come on top of those this one started.
+        """
+        rank = [*busy, worker].index(worker)
+        asked = self.asked(pool)
+        return bool(asked) and all(
+            isinstance(a, SlurmPool) and rank >= a.max_workers for a in asked
+        )
+
     def _hand_out(
         self,
         connection: ServerConnection,
@@ -907,34 +923,24 @@ class Manager:
             for lease in self.leases.values()
         ):
             return None
-        # Workers of an earlier manager can come on top of those this one started.
-        rank = [*busy, worker].index(worker)
-        asked = self.asked(pool)
-        if asked and all(
-            isinstance(a, SlurmPool) and rank >= a.max_workers for a in asked
-        ):
+        if self._too_many(pool, worker, busy):
             return None
         room = busy.get(worker, self.last_asked[pool].worker)
         keep = worker == max(
             busy, key=lambda w: (busy[w].gpus, busy[w].cpus), default=None
         )
-        # A stopped batch may be about to start: its script has yet to say so, or
-        # its folder to be looked at. What is less urgent would only be stopped.
-        coming = next(
-            (
-                self._batch_rank(stopped)[0]
-                for stopped in self._startable(pool, held=True)
-                if stopped.why == ""
-            ),
-            math.inf,
-        )
-        for (urgent, _), lead, cap, _ in self._starts(pool, room=room, keep=keep):
-            if urgent > coming:
-                return None
-            throttle = self.placed[lead].throttle
+        for _, lead, cap, _ in self._starts(pool, room=room, keep=keep):
+            placed = self.placed[lead]
             job = self._fill(pool, lead, cap)
             lease = self.leases[connection] = _Lease(
-                connection, job.specs, job, pool, worker, throttle, time.monotonic()
+                connection,
+                job.specs,
+                job,
+                pool,
+                worker,
+                placed.throttle,
+                placed.preemptible,
+                time.monotonic(),
             )
             return lease
         return None
@@ -995,7 +1001,8 @@ class Manager:
         how many specs.
 
         A stopped batch waits until its throttle has room for all of it, as one
-        that is cut starts over, unless its throttle never has that much. With
+        that is cut starts over, unless its throttle never has that much. What is
+        less urgent than one that may be about to start waits for it. With
         ``soon``, also what a worker started now could be in time for: slots
         about to open, and stopped batches whose working folder is not free yet.
         With ``room``, only what fits in it, and with ``keep`` only what also
@@ -1003,7 +1010,6 @@ class Manager:
         """
         whole = self.last_asked[pool].worker
         now = time.monotonic()
-        self.cooling = [(name, until) for name, until in self.cooling if until > now]
         ahead = _SLOT_WAIT_S if soon else 0.0
         running = Counter(name for name, until in self.cooling if until > now + ahead)
         for lease in self.leases.values():
@@ -1029,14 +1035,21 @@ class Manager:
                 if room is not None and not room.fits(share or whole):
                     return
 
+        startable = self._startable(pool, held=not soon)
+        # Its script has yet to say that it runs again, or its folder to be looked
+        # at. What is less urgent would only be stopped again.
+        undecided = (batch for batch in startable if not soon and batch.why == "")
+        coming = next((self._batch_rank(batch)[0] for batch in undecided), math.inf)
         # Of equals, the unstarted go first.
         stopped = (
             (self._batch_rank(batch), ticket, batch.specs)
-            for ticket, batch in enumerate(self._startable(pool), self.tickets + 1)
-            if soon or batch.why is None
+            for ticket, batch in enumerate(startable, self.tickets + 1)
+            if soon or (batch.why is None and not batch.held)
         )
         unstarted = (queues(*key, heap) for key, heap in heaps.items())
         for rank, _, specs in merge(*unstarted, stopped):
+            if rank[0] > coming:
+                return
             first, count = next(iter(specs)), len(specs)
             least = count if first in self.stopped_in else 1
             placed = self.placed[first]

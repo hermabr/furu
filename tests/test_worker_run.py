@@ -1490,7 +1490,7 @@ def test_idle_workers_of_a_shared_slurm_pool_wait_as_its_scripts_ask(
     # A busy worker ranks before every idle one.
     busy = cast(ServerConnection, object())
     job = _job(RunLeaf(value=1))
-    manager.leases[busy] = _Lease(busy, [], job, "p", "busy", None, 0.0)
+    manager.leases[busy] = _Lease(busy, [], job, "p", "busy", None, True, 0.0)
     assert left() == [0 - 10, 0 - 9, 50 - 8, 100 - 7]
     # Only the scripts that are connected count: here the one with 3 workers.
     del manager.scripts[0]
@@ -1715,6 +1715,64 @@ def test_a_job_nobody_wants_leaves_its_room_to_the_urgent_one() -> None:
     assert _sent(manager) == []
     assert _leased(manager).specs == _ids([RunLeaf(value=2)])
     assert _leased(manager).specs == _ids([RunLeaf(value=1)])
+
+
+def test_only_a_job_that_would_run_again_as_it_was_is_stopped() -> None:
+    batch = [BatchedRunLeaf(value=value) for value in range(2)]
+    manager = _manager(batch)
+    lease = _leased(manager)
+    for spec in batch:
+        _submit(manager, [spec], plan_path=_plan(f"e{spec.value}"))
+    # Two scripts now answer for one spec each, so its folder would be of no use.
+    manager._drop(manager.scripts.pop(0))
+    _submit(manager, [RunLeaf(value=2)], priority=1)
+    assert _told_to_stop(manager) == []
+    # Once one script answers for both, it is.
+    _submit(manager, batch)
+    for _ in batch:
+        manager._drop(manager.scripts.pop(0))
+    assert _told_to_stop(manager) == [lease]
+
+
+def test_a_worker_that_no_script_asks_for_makes_no_room() -> None:
+    backend = replace(SHARED, max_workers=1)
+    kept = [SizedRunLeaf(gpus=1, nth=9, preemptible=False)]
+    manager = _manager([*kept, *_sized(5, 4)], backends=[SHARED])
+    first = _fill(manager, "w1")
+    assert _gpus(first) == [5] and _gpus(_fill(manager, "w2")) == [4, 1]
+    for script in manager.scripts:
+        script.pools = {SHARED.pool_key: backend.pool()}
+    script, _ = _submit(manager, _sized(4), backends=[SHARED], priority=1)
+    script.pools = {SHARED.pool_key: backend.pool()}
+    # It fits beside the jobs of w2, which gets no more.
+    assert _told_to_stop(manager) == first
+
+
+def test_no_job_is_stopped_while_a_more_urgent_one_may_run_again() -> None:
+    manager = _manager([RunLeaf(value=0)], backends=[GPU_POOL])
+    other = _leased(manager, GPU_POOL)
+    low, urgent, large = _sized(4, 4, 8)
+    _submit(manager, [low], backends=[SHARED])
+    _submit(manager, [urgent], backends=[SHARED], priority=2)
+    running = _fill(manager)
+    assert _gpus(running) == [4, 4]
+    _submit(manager, [large], backends=[SHARED], priority=1)
+    _end(manager, running[0], JobFailedResult(error="boom"))
+    # Its script has yet to answer, which another pool does not wait for.
+    assert _told_to_stop(manager) == []
+    _submit(manager, [RunLeaf(value=1)], backends=[GPU_POOL], priority=1)
+    assert _told_to_stop(manager) == [other]
+
+
+def test_waiting_does_not_spin_while_a_job_is_stopping() -> None:
+    limited = [LimitedRunLeaf(value=0)]
+    manager = _manager(limited)
+    _end(manager, _leased(manager))
+    with manager.lock:
+        manager._wait()  # its min_seconds are over
+        started = time.monotonic()
+        manager._wait(0.05)
+    assert time.monotonic() - started >= 0.05
 
 
 def test_a_retry_of_an_urgent_job_finds_the_room_that_was_made_for_it() -> None:
