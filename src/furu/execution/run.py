@@ -89,7 +89,7 @@ class Run:
         """Say how ``objs`` run, and wait for the ones that are new to this run.
 
         Specs that run the same way are one group: the same class folder,
-        process and throttle, and on each pool that can run them the same batch.
+        process, throttle and preemptible, and on each pool the same batch.
         """
         groups: dict[tuple[object, ...], Group] = {}
         nowhere = []
@@ -113,6 +113,7 @@ class Run:
                 metadata.required_environment_variables,
                 metadata.reuse,
                 metadata.throttle,
+                metadata.preemptible,
             )
             if (group := groups.get(how)) is None:
                 group = groups[how] = Group(
@@ -124,6 +125,7 @@ class Run:
                         for key, (name, cap), share in pools
                     },
                     throttle=metadata.throttle,
+                    preemptible=metadata.preemptible,
                 )
             group.specs[obj.object_id] = metadata.priority
         if nowhere:
