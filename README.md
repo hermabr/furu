@@ -34,5 +34,6 @@ class Eval(furu.Spec):
         return furu.Metadata(priority=1)  # 0 by default
 ```
 
-This never stops a running job, and what the spec waits for does not move up with it. Specs with the same batch key need the
-same one. Without `on=`, specs still run in the order they are listed.
+This never stops a running job, and what the spec waits for does not move up with it.
+Specs with the same batch key need the same one. Without `on=`, specs still run in the
+order they are listed.
