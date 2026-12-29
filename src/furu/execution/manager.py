@@ -912,11 +912,11 @@ class Manager:
     ) -> _Lease | None:
         """Give ``worker``, one of ``pool``, its next job, if there is one for it.
 
-        The highest priority goes first. Of equals, unstarted specs do, in the
-        order they became ready, and then stopped batches. One that does not fit
-        beside the worker's other jobs is passed over, but the ``busy`` worker
-        with the most room keeps the first one's share of it free. A worker whose
-        jobs are told to stop gets none until they have ended.
+        The highest priority goes first. Of equals, larger shares go first, then
+        unstarted specs in the order they became ready, then stopped batches. One
+        that does not fit beside the worker's other jobs is passed over, but the
+        ``busy`` worker with the most room keeps the first one's share of it free.
+        A worker whose jobs are told to stop gets none until they have ended.
         """
         if any(
             lease.gives_way and (lease.pool, lease.worker) == (pool, worker)
@@ -1025,13 +1025,14 @@ class Manager:
 
         def queues(
             throttle: Throttle | None, share: Worker | None, heap: list[_Entry]
-        ) -> Iterator[_Entry]:
+        ) -> Iterator[tuple[_Rank, tuple[int, int, int], int, OrderedDict[str, None]]]:
             while heap and not heap[0][-1]:
                 heappop(heap)
-            for entry in heap:
+            size = _size(share or whole)
+            for rank, ticket, specs in heap:
                 if throttle and running[throttle.name] >= throttle.max_running:
                     return
-                yield entry
+                yield rank, size, ticket, specs
                 if room is not None and not room.fits(share or whole):
                     return
 
@@ -1040,14 +1041,19 @@ class Manager:
         # at. What is less urgent would only be stopped again.
         undecided = (batch for batch in startable if not soon and batch.why == "")
         coming = next((self._batch_rank(batch)[0] for batch in undecided), math.inf)
-        # Of equals, the unstarted go first.
+        # Of equals, larger shares go first, then unstarted before stopped.
         stopped = (
-            (self._batch_rank(batch), ticket, batch.specs)
+            (
+                self._batch_rank(batch),
+                _size(self._share(pool, batch.specs[0])),
+                ticket,
+                batch.specs,
+            )
             for ticket, batch in enumerate(startable, self.tickets + 1)
             if soon or (batch.why is None and not batch.held)
         )
         unstarted = (queues(*key, heap) for key, heap in heaps.items())
-        for rank, _, specs in merge(*unstarted, stopped):
+        for rank, _, _, specs in merge(*unstarted, stopped):
             if rank[0] > coming:
                 return
             first, count = next(iter(specs)), len(specs)
@@ -1072,13 +1078,16 @@ class Manager:
         """That of its most urgent spec."""
         return min(map(self._rank, batch.specs))
 
+    def _share(self, pool: str, spec: str) -> Worker:
+        return self.placed[spec].pools[pool].share or self.last_asked[pool].worker
+
     def _startable(self, pool: str, *, held: bool = False) -> list[_Stopped]:
         """The stopped batches that only wait for a worker of ``pool``, or, with
         ``held``, for their script too.
 
-        The highest priority first, then the oldest. One whose ``why`` is not
-        None can not go out yet: its working folder was not looked at, or was
-        not free to take.
+        The highest priority first, then larger shares, then the oldest. One whose
+        ``why`` is not None can not go out yet: its working folder was not looked
+        at, or was not free to take.
         """
         startable = [
             stopped
@@ -1087,7 +1096,13 @@ class Manager:
             and pool in self.placed[stopped.specs[0]].pools
             and not any(map(self.dag.waits, stopped.specs))
         ]
-        return sorted(startable, key=self._batch_rank)
+        return sorted(
+            startable,
+            key=lambda batch: (
+                self._batch_rank(batch),
+                _size(self._share(pool, batch.specs[0])),
+            ),
+        )
 
     def _fill(self, pool: str, lead: str, cap: int) -> Job:
         """Take up to ``cap`` specs that run as ``lead`` does, for a worker of ``pool``.
@@ -1175,6 +1190,11 @@ class Manager:
                     else:
                         index += 1
             return min(len(rooms), max_workers)
+
+
+def _size(worker: Worker) -> tuple[int, int, int]:
+    """Negated share size: larger shares go first among equal priorities."""
+    return -worker.gpus, -worker.cpus, -worker.memory_gib
 
 
 def _peer(connection: ServerConnection) -> str:
