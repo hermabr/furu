@@ -1605,6 +1605,55 @@ def test_demand_is_how_many_workers_the_jobs_fill(
     assert manager.demand(SHARED.pool_key) == workers
 
 
+class EqualSizedLeaf(Spec):
+    gpus: int
+    value: int = 0
+    priority: int = 0
+
+    def metadata(self) -> Metadata:
+        return Metadata(priority=self.priority)
+
+    def runs_on(self, worker: Worker) -> bool:
+        return worker.gpus >= self.gpus
+
+    def create(self) -> str:
+        return "x"
+
+
+def test_equal_priority_jobs_start_largest_share_first() -> None:
+    objs = [
+        EqualSizedLeaf(gpus=0, value=0),
+        EqualSizedLeaf(gpus=1, value=1),
+        EqualSizedLeaf(gpus=4, value=2),
+        EqualSizedLeaf(gpus=8, value=3),
+        EqualSizedLeaf(gpus=1, value=4, priority=1),
+    ]
+    manager = _manager(objs, backends=[SHARED])
+
+    # Explicit spec priority still beats size; then w1 keeps room for the 8-GPU job.
+    first = _fill(manager, "w1")
+    assert [lease.specs for lease in first] == [_ids([objs[4]])]
+    # Once w2 takes the 8-GPU job, w1 runs the remaining equal-priority jobs largest first.
+    assert _gpus(_fill(manager, "w2")) == [8]
+    assert _gpus(_fill(manager, "w1")) == [4, 1, 0]
+
+
+def test_equal_priority_stopped_batches_start_largest_share_first() -> None:
+    small = EqualSizedLeaf(gpus=1, value=0)
+    big = EqualSizedLeaf(gpus=8, value=1)
+    manager = Manager(url="ws://unused", manager_dir=None)
+    script, run = _submit(manager, [small], backends=[SHARED])
+    (first,) = _fill(manager, "w1")
+    script2, run2 = _submit(manager, [big], backends=[SHARED])
+    (second,) = _fill(manager, "w2")
+    # Fail small first, then big, so small is older in manager.stopped.
+    for lease, who, its in ((first, script, run), (second, script2, run2)):
+        _end(manager, lease, JobFailedResult(error="boom"))
+        _answer(manager, who, its)
+    assert _gpus(_fill(manager, "w3")) == [8]
+    assert _gpus(_fill(manager, "w4")) == [1]
+
+
 def test_the_manager_lets_go_of_a_slurm_worker_that_idles_too_long() -> None:
     manager = Manager(url="ws://unused", manager_dir=None)
     backend = SlurmWorkerBackend(

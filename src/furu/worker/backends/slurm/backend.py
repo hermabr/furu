@@ -30,9 +30,10 @@ class SlurmWorkerBackend:
         )
 
     a worker runs eight 1-GPU jobs, then one 4-GPU job beside four of those, and
-    CPU jobs on the CPUs they leave. Slurm hands out whole cores, so where a
-    core has 2 CPUs give each size an even number. A step's process ends with
-    its job, so ``Metadata.reuse`` has no effect here.
+    CPU jobs on the CPUs they leave. Among jobs of equal priority, larger shares
+    go first, e.g. an 8-GPU job before 4-GPU or 1-GPU ones. Slurm hands out whole
+    cores, so where a core has 2 CPUs give each size an even number. A step's
+    process ends with its job, so ``Metadata.reuse`` has no effect here.
     """
 
     max_workers: int
