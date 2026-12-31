@@ -803,8 +803,8 @@ class Manager:
 
         The highest priority goes first. Of equals, larger shares go first, then
         unstarted specs in the order they became ready, then stopped batches. One
-        that does not fit beside the worker's other jobs is passed over, but the
-        ``busy`` worker with the most room keeps the first one's share of it free.
+        that does not fit beside the worker's other jobs is passed over, except
+        on the ``busy`` worker with the most room, which stops there to make way.
         """
         # Workers of an earlier manager can come on top of those this one started.
         rank = [*busy, worker].index(worker)
@@ -884,8 +884,8 @@ class Manager:
         that is cut starts over, unless its throttle never has that much. With
         ``soon``, also what a worker started now could be in time for: slots
         about to open, and stopped batches whose working folder is not free yet.
-        With ``room``, only what fits in it, and with ``keep`` only what also
-        leaves the first that does not its share.
+        With ``room``, only what fits in it, and with ``keep``, stop at the first
+        job that does not fit.
         """
         whole = self.last_asked[pool].worker
         now = time.monotonic()
@@ -942,7 +942,7 @@ class Manager:
             if room is None or room.fits(share):
                 yield first, cap, count
             elif keep:
-                room, keep = room - share, False
+                return
 
     def _rank(self, spec: str) -> _Rank:
         return -self.dag.nodes[spec].priority, -self.placed[spec].specs[spec]

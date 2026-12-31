@@ -234,41 +234,83 @@ def test_slurm_resources_emit_gpu_option(gpus: int, expected_args: list[str]) ->
 
 
 def test_a_job_gets_the_first_job_size_its_runs_on_takes_or_the_whole_worker() -> None:
-    cpu = Worker(cpus=2, memory_gib=8)
-    gpu = Worker(cpus=6, gpus=1, memory_gib=50)
+    one = Worker(cpus=8, gpus=1, memory_gib=62)
+    four = Worker(cpus=32, gpus=4, memory_gib=250)
     backend = _slurm_backend(
         resources=SlurmResources(cpus_per_worker=64, gpus=8, memory=MemoryPerNode(500)),
-        job_sizes=(cpu, gpu),
+        job_sizes=(one, four),
         labels=("hopper",),
     )
 
     assert [
         share_for(backend, SlurmMixLeaf(gpus=gpus, meet="", others=0))
-        for gpus in (0, 1, 2, 9)
+        for gpus in (1, 2, 5, 9)
     ] == [
-        replace(cpu, labels=("hopper",)),
-        replace(gpu, labels=("hopper",)),
+        replace(one, labels=("hopper",)),
+        replace(four, labels=("hopper",)),
         backend.worker,
         None,
     ]
 
 
 @pytest.mark.parametrize(
-    ("overrides", "size"),
+    ("overrides", "sizes"),
     [
-        ({"memory": None}, Worker(memory_gib=1)),
-        ({"nodes": 2}, Worker(memory_gib=1)),
-        ({}, Worker(cpus=1)),
-        ({}, Worker(cpus=0, memory_gib=1)),
-        ({}, Worker(gpus=1, memory_gib=1)),
+        ({"memory": None}, (Worker(memory_gib=1),)),
+        ({"nodes": 2}, (Worker(memory_gib=1),)),
+        ({}, (Worker(cpus=1),)),
+        ({}, (Worker(cpus=0, memory_gib=1),)),
+        ({}, (Worker(gpus=1, memory_gib=1),)),
+        (
+            {"gpus": 8, "cpus_per_worker": 64, "memory": MemoryPerNode(500)},
+            (Worker(cpus=2, memory_gib=8),),
+        ),
+        (
+            {"gpus": 8, "cpus_per_worker": 64, "memory": MemoryPerNode(500)},
+            (Worker(cpus=10, gpus=1, memory_gib=50),),
+        ),
+        (
+            {"gpus": 8, "cpus_per_worker": 64, "memory": MemoryPerNode(500)},
+            (Worker(cpus=8, gpus=1, memory_gib=63),),
+        ),
+        (
+            {"gpus": 8, "cpus_per_worker": 64, "memory": MemoryPerNode(500)},
+            (Worker(cpus=16, gpus=2, memory_gib=150),),
+        ),
+        (
+            {"gpus": 7, "cpus_per_worker": 56, "memory": MemoryPerNode(400)},
+            (Worker(cpus=16, gpus=2, memory_gib=100),),
+        ),
+        (
+            {"gpus": 6, "cpus_per_worker": 48, "memory": MemoryPerNode(300)},
+            (
+                Worker(cpus=16, gpus=2, memory_gib=100),
+                Worker(cpus=24, gpus=3, memory_gib=150),
+            ),
+        ),
+        (
+            {"gpus": 8, "cpus_per_worker": 64, "memory": MemoryPerNode(500)},
+            (
+                Worker(cpus=32, gpus=4, memory_gib=250),
+                Worker(cpus=8, gpus=1, memory_gib=62),
+            ),
+        ),
     ],
 )
 def test_job_sizes_must_be_parts_of_one_node(
-    overrides: dict[str, Any], size: Worker
+    overrides: dict[str, Any], sizes: tuple[Worker, ...]
 ) -> None:
     resources = SlurmResources(cpus_per_worker=4, memory=MemoryPerNode(8))
     with pytest.raises(ValueError, match="job.size"):
-        _slurm_backend(resources=replace(resources, **overrides), job_sizes=(size,))
+        _slurm_backend(resources=replace(resources, **overrides), job_sizes=sizes)
+
+
+def test_cpu_only_workers_accept_cpu_job_sizes() -> None:
+    backend = _slurm_backend(
+        resources=SlurmResources(cpus_per_worker=8, memory=MemoryPerNode(16)),
+        job_sizes=(Worker(cpus=2, memory_gib=4), Worker(cpus=4, memory_gib=8)),
+    )
+    assert len(backend.job_sizes) == 2
 
 
 def test_slurm_resources_emit_node_count() -> None:
@@ -896,8 +938,8 @@ def test_one_allocation_runs_a_changing_mix_of_job_sizes(
     )
     backend = _slurm_backend(
         max_workers=1,
-        resources=SlurmResources(cpus_per_worker=6, gpus=4, memory=MemoryPerNode(6)),
-        job_sizes=tuple(Worker(cpus=n or 1, gpus=n, memory_gib=1) for n in (0, 1, 2)),
+        resources=SlurmResources(cpus_per_worker=4, gpus=4, memory=MemoryPerNode(4)),
+        job_sizes=tuple(Worker(cpus=n, gpus=n, memory_gib=n) for n in (1, 2)),
     )
 
     def mix(name: str, *gpus: int) -> list[SlurmMixLeaf]:
@@ -915,7 +957,7 @@ def test_one_allocation_runs_a_changing_mix_of_job_sizes(
         # Every job of a mix waits for the rest of it, so they ran at once.
         for objs in (
             mix("even", 1, 1, 1, 1),
-            mix("mixed", 2, 1, 1, 0, 0),
+            mix("mixed", 2, 1, 1),
             mix("one", 4),
         ):
             assert furu.create(objs, on=[backend]) == ["100"] * len(objs)
@@ -923,7 +965,7 @@ def test_one_allocation_runs_a_changing_mix_of_job_sizes(
     assert len(_sbatch_records(record_file)) == 1
     steps = [r["argv"] for r in _read_records(record_file) if r["executable"] == "srun"]
     asked = Counter(arg for argv in steps for arg in argv if arg.startswith("--gpus="))
-    assert asked == {"--gpus=0": 2, "--gpus=1": 6, "--gpus=2": 1, "--gpus=4": 1}
+    assert asked == {"--gpus=1": 6, "--gpus=2": 1, "--gpus=4": 1}
 
 
 # --- fake Slurm ----------------------------------------------------------------------
