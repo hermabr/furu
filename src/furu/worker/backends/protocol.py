@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import replace
 from typing import TYPE_CHECKING, Protocol
 
 if TYPE_CHECKING:
@@ -18,6 +19,11 @@ class WorkerBackend(Protocol):
         ...
 
     @property
+    def job_sizes(self) -> tuple[Worker, ...]:
+        """The parts of a worker a job can have; empty if one job has it whole."""
+        ...
+
+    @property
     def accepts(self) -> Callable[[Spec], bool] | None:
         """Which specs this pool's workers take; None takes every spec."""
         ...
@@ -32,7 +38,11 @@ class WorkerBackend(Protocol):
         ...
 
 
-def can_run(backend: WorkerBackend, spec: Spec) -> bool:
-    return (backend.accepts is None or backend.accepts(spec)) and spec.runs_on(
-        backend.worker
-    )
+def share_for(backend: WorkerBackend, spec: Spec) -> Worker | None:
+    """What ``spec`` gets of a worker: the first job size that its ``runs_on``
+    takes, or else the whole worker, or None if it does not take that either."""
+    if backend.accepts is not None and not backend.accepts(spec):
+        return None
+    whole = backend.worker
+    sizes = (replace(size, labels=whole.labels) for size in backend.job_sizes)
+    return next(filter(spec.runs_on, (*sizes, whole)), None)

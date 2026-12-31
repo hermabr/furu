@@ -26,9 +26,8 @@ from furu.dag import why_stuck
 from furu.dependencies import missing_dependencies
 from furu.execution.launch import missing
 from furu.logging import _display_path, get_logger
-from furu.resources import Worker
 from furu.utils import error_summary, format_duration
-from furu.worker.backends.protocol import WorkerBackend, can_run
+from furu.worker.backends.protocol import WorkerBackend, share_for
 from furu.worker.messages import (
     Batch,
     ErrorMessage,
@@ -80,7 +79,7 @@ class Run:
     # worker's filesystem may not show those yet, so they rerun at the next
     # poll and not at once.
     waiting: list[list[str]] = field(default_factory=list)
-    firsts: dict[tuple[Worker, str], Spec] = field(default_factory=dict)
+    firsts: dict[str, Spec] = field(default_factory=dict)
 
     # A worker's filesystem can take about a minute to show a version another
     # node just published (NFS caches directory listings).
@@ -96,9 +95,13 @@ class Run:
         nowhere = []
         for obj in objs:
             pools = tuple(
-                (key, batch_of(obj, backend.worker, self.firsts))
+                (
+                    key,
+                    batch_of(obj, share, self.firsts),
+                    share if backend.job_sizes else None,
+                )
                 for key, backend in self.backends.items()
-                if can_run(backend, obj)
+                if (share := share_for(backend, obj)) is not None
             )
             if not pools:
                 nowhere.append(obj.object_id)
@@ -117,7 +120,8 @@ class Run:
                     class_dir=obj._class_dir,
                     process=ProcessSettings.from_metadata(metadata),
                     pools={
-                        key: Batch(batch=name, cap=cap) for key, (name, cap) in pools
+                        key: Batch(batch=name, cap=cap, share=share)
+                        for key, (name, cap), share in pools
                     },
                     throttle=metadata.throttle,
                 )

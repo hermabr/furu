@@ -4,6 +4,7 @@ import queue
 import threading
 import time
 import traceback
+from collections.abc import Callable
 from pathlib import Path
 from typing import assert_never
 
@@ -47,11 +48,14 @@ def _start_job_thread(
     threading.Thread(target=run, name="furu-worker-job", daemon=True).start()
 
 
-def worker_loop(url: str) -> bool:
+def worker_loop(url: str, *, ask: Callable[[], None] | None = None) -> bool:
     """Run jobs from the manager at ``url`` until the connection closes.
 
     Returns whether the manager went away, rather than having no more work for
     this worker. Either way the current job is finished first.
+
+    A job that shares this worker is the last on its connection: ``ask`` opens
+    another, which asks for the jobs that run beside it.
 
     The URL ends in ``/workers/<pool>/<worker>``, which is all that says who
     this worker is. Only a Slurm worker has output of its own, its job's
@@ -89,6 +93,11 @@ def worker_loop(url: str) -> bool:
                         assert job is None
                         job = event
                         started = time.monotonic()
+                        if job.share is not None:
+                            assert ask is not None
+                            # An earlier job's child may still use the GPUs.
+                            child_slot.close()
+                            ask()
                         if own_output:
                             if job.execution_log != execution_log:
                                 execution_log = job.execution_log
@@ -122,7 +131,6 @@ def worker_loop(url: str) -> bool:
                                 job.label,
                                 format_duration(time.monotonic() - started),
                             )
-                        job = None
                         if connected:
                             try:
                                 connection.send(
@@ -132,6 +140,9 @@ def worker_loop(url: str) -> bool:
                                 )
                             except ConnectionClosed:
                                 connected = False
+                        if job.share is not None:
+                            return False
+                        job = None
                     case _:
                         assert_never(event)
         # Only a manager with no more work for this worker closes normally; a

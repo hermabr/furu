@@ -13,6 +13,7 @@ from typing import assert_never
 from furu.code_trace import _REPO_ROOT_ENV_VAR
 from furu.config import _Config
 from furu.logging import get_logger
+from furu.resources import Worker
 from furu.snapshot import CodeLocation
 from furu.storage import attempt_lock
 from furu.storage._layout import log_path_in
@@ -25,6 +26,9 @@ _RETIRE_TIMEOUT_SECONDS = 5.0
 @dataclass(slots=True)
 class _Child:
     process: subprocess.Popen[str]
+    # Asked to stop, srun has Slurm kill the whole step, and then exits. Killed
+    # itself, it would leave the step running.
+    stop: signal.Signals
     environment: dict[str, str]
     code: CodeLocation
     config: _Config
@@ -103,6 +107,7 @@ class ChildSlot:
         result = self._request(child, job)
         if (
             settings.reuse == "never"
+            or job.share is not None  # idle, it would keep its share from others
             or child.process.poll() is not None
             or (isinstance(result, JobFailedResult) and result.stale_code)
         ):
@@ -111,7 +116,7 @@ class ChildSlot:
 
     def kill(self) -> None:
         if (child := self._child) is not None:
-            _kill(child.process)
+            _kill(child)
 
     def close(self) -> None:
         child, self._child = self._child, None
@@ -125,7 +130,7 @@ class ChildSlot:
         try:
             child.process.wait(timeout=_RETIRE_TIMEOUT_SECONDS)
         except subprocess.TimeoutExpired:
-            _kill(child.process)
+            _kill(child)
             child.process.wait()
         self._logger.debug("retired child %d", child.process.pid)
 
@@ -134,7 +139,7 @@ class ChildSlot:
         # and anything written outside one lands in this worker's own output.
         # Its own process group lets a kill reach what the job started.
         process = subprocess.Popen(
-            [str(job.code.python), "-m", "furu.worker._child"],
+            [*_step(job.share), str(job.code.python), "-m", "furu.worker._child"],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             cwd=job.code.cwd,
@@ -148,6 +153,7 @@ class ChildSlot:
         self._logger.debug("spawned child %d", process.pid)
         return _Child(
             process=process,
+            stop=signal.SIGKILL if job.share is None else signal.SIGTERM,
             environment=environment,
             code=job.code,
             config=job.config,
@@ -172,7 +178,7 @@ class ChildSlot:
         # No answer: the child died or was killed. Nothing of it may be left
         # writing to the folder when the folder is given up, and only this
         # process knows that the child is dead.
-        _kill(child.process)
+        _kill(child)
         returncode = child.process.wait()
         attempt_lock.release_child(job.folder, token)
         if returncode < 0:
@@ -191,15 +197,32 @@ class ChildSlot:
         return JobFailedResult(error=f"{_tail(job.folder)}subprocess died: {reason}")
 
 
-def _kill(process: subprocess.Popen[str]) -> None:
-    """SIGKILL the child's process group, e.g. its DataLoader workers.
+def _step(share: Worker | None) -> list[str]:
+    """The command that runs another on ``share`` of this Slurm job.
+
+    Slurm picks the cores and GPUs, holds the step to them and to the memory,
+    and starts it once they are free.
+    """
+    if share is None:
+        return []
+    return [
+        *("srun", "--exact", "--nodes=1", "--ntasks=1", "--export=ALL"),
+        f"--cpus-per-task={share.cpus}",
+        f"--gpus={share.gpus}",
+        f"--mem={share.memory_gib}G",
+    ]
+
+
+def _kill(child: _Child) -> None:
+    """Kill the child's process group, e.g. its DataLoader workers.
 
     Helpers that outlive the child would keep its GPU memory and its end of the
     protocol pipe, so the worker would hang waiting for the child's reply.
-    Processes in their own session escape, e.g. the ranks torchrun starts.
+    Processes in their own session escape, e.g. the ranks torchrun starts,
+    unless they are in a Slurm step.
     """
     with suppress(ProcessLookupError):
-        os.killpg(process.pid, signal.SIGKILL)
+        os.killpg(child.process.pid, child.stop)
 
 
 def _tail(folder: Path) -> str:

@@ -9,6 +9,7 @@ import sys
 import textwrap
 import threading
 import time
+from collections import Counter
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field, replace
 from functools import partial
@@ -34,6 +35,7 @@ from furu.provenance import (
 from furu.resources import Worker
 from furu.slurm_workers import SlurmWorkers, _Pool
 from furu.snapshot import CodeLocation
+from furu.worker.backends.protocol import share_for
 from furu.worker.backends.slurm.backend import SlurmExport, SlurmWorkerBackend
 from furu.worker.backends.slurm.resources import (
     MemoryPerCpu,
@@ -229,6 +231,86 @@ def test_slurm_resources_emit_gpu_option(gpus: int, expected_args: list[str]) ->
         "--cpus-per-task=1",
         *expected_args,
     ]
+
+
+def test_a_job_gets_the_first_job_size_its_runs_on_takes_or_the_whole_worker() -> None:
+    one = Worker(cpus=8, gpus=1, memory_gib=62)
+    four = Worker(cpus=32, gpus=4, memory_gib=250)
+    backend = _slurm_backend(
+        resources=SlurmResources(cpus_per_worker=64, gpus=8, memory=MemoryPerNode(500)),
+        job_sizes=(one, four),
+        labels=("hopper",),
+    )
+
+    assert [
+        share_for(backend, SlurmMixLeaf(gpus=gpus, meet="", others=0))
+        for gpus in (1, 2, 5, 9)
+    ] == [
+        replace(one, labels=("hopper",)),
+        replace(four, labels=("hopper",)),
+        backend.worker,
+        None,
+    ]
+
+
+@pytest.mark.parametrize(
+    ("overrides", "sizes"),
+    [
+        ({"memory": None}, (Worker(memory_gib=1),)),
+        ({"nodes": 2}, (Worker(memory_gib=1),)),
+        ({}, (Worker(cpus=1),)),
+        ({}, (Worker(cpus=0, memory_gib=1),)),
+        ({}, (Worker(gpus=1, memory_gib=1),)),
+        (
+            {"gpus": 8, "cpus_per_worker": 64, "memory": MemoryPerNode(500)},
+            (Worker(cpus=2, memory_gib=8),),
+        ),
+        (
+            {"gpus": 8, "cpus_per_worker": 64, "memory": MemoryPerNode(500)},
+            (Worker(cpus=10, gpus=1, memory_gib=50),),
+        ),
+        (
+            {"gpus": 8, "cpus_per_worker": 64, "memory": MemoryPerNode(500)},
+            (Worker(cpus=8, gpus=1, memory_gib=63),),
+        ),
+        (
+            {"gpus": 8, "cpus_per_worker": 64, "memory": MemoryPerNode(500)},
+            (Worker(cpus=16, gpus=2, memory_gib=150),),
+        ),
+        (
+            {"gpus": 7, "cpus_per_worker": 56, "memory": MemoryPerNode(400)},
+            (Worker(cpus=16, gpus=2, memory_gib=100),),
+        ),
+        (
+            {"gpus": 6, "cpus_per_worker": 48, "memory": MemoryPerNode(300)},
+            (
+                Worker(cpus=16, gpus=2, memory_gib=100),
+                Worker(cpus=24, gpus=3, memory_gib=150),
+            ),
+        ),
+        (
+            {"gpus": 8, "cpus_per_worker": 64, "memory": MemoryPerNode(500)},
+            (
+                Worker(cpus=32, gpus=4, memory_gib=250),
+                Worker(cpus=8, gpus=1, memory_gib=62),
+            ),
+        ),
+    ],
+)
+def test_job_sizes_must_be_parts_of_one_node(
+    overrides: dict[str, Any], sizes: tuple[Worker, ...]
+) -> None:
+    resources = SlurmResources(cpus_per_worker=4, memory=MemoryPerNode(8))
+    with pytest.raises(ValueError, match="job.size"):
+        _slurm_backend(resources=replace(resources, **overrides), job_sizes=sizes)
+
+
+def test_cpu_only_workers_accept_cpu_job_sizes() -> None:
+    backend = _slurm_backend(
+        resources=SlurmResources(cpus_per_worker=8, memory=MemoryPerNode(16)),
+        job_sizes=(Worker(cpus=2, memory_gib=4), Worker(cpus=4, memory_gib=8)),
+    )
+    assert len(backend.job_sizes) == 2
 
 
 def test_slurm_resources_emit_node_count() -> None:
@@ -822,6 +904,70 @@ def test_create_on_slurm_goes_through_the_manager_to_a_worker_that_outlives_it(
     assert [path.name for path in worker_dir.iterdir()] == ["100_0.log"]
 
 
+class SlurmMixLeaf(furu.Spec):
+    """Ends once ``others`` more jobs of its mix run beside it."""
+
+    gpus: int
+    meet: str
+    others: int
+    value: int = 0
+
+    def runs_on(self, worker: Worker) -> bool:
+        return worker.gpus >= self.gpus
+
+    def create(self) -> str:
+        (Path(self.meet) / f"{self.gpus}_{self.value}").touch()
+        deadline = time.monotonic() + 30
+        while len(list(Path(self.meet).iterdir())) <= self.others:
+            assert time.monotonic() < deadline
+            time.sleep(0.05)
+        return os.environ["SLURM_JOB_ID"]
+
+
+def test_one_allocation_runs_a_changing_mix_of_job_sizes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    record_file, _active_file = _install_fake_slurm(tmp_path, monkeypatch)
+    monkeypatch.setenv("FURU_FAKE_SLURM_LAUNCH", "1")
+    monkeypatch.setattr(run_module, "_prepare_snapshot", lambda _: CodeLocation.here())
+    address = tmp_path / "manager" / "address.json"
+    monkeypatch.setattr(
+        run_module,
+        "_connect_to_manager",
+        lambda: connect(json.loads(address.read_text())["url"], max_size=None),
+    )
+    backend = _slurm_backend(
+        max_workers=1,
+        resources=SlurmResources(cpus_per_worker=4, gpus=4, memory=MemoryPerNode(4)),
+        job_sizes=tuple(Worker(cpus=n, gpus=n, memory_gib=n) for n in (1, 2)),
+    )
+
+    def mix(name: str, *gpus: int) -> list[SlurmMixLeaf]:
+        (meet := tmp_path / name).mkdir()
+        return [
+            SlurmMixLeaf(gpus=n, meet=str(meet), others=len(gpus) - 1, value=value)
+            for value, n in enumerate(gpus)
+        ]
+
+    with Manager.serve(
+        listen_host="127.0.0.1",
+        connect_host="127.0.0.1",
+        manager_dir=tmp_path / "manager",
+    ):
+        # Every job of a mix waits for the rest of it, so they ran at once.
+        for objs in (
+            mix("even", 1, 1, 1, 1),
+            mix("mixed", 2, 1, 1),
+            mix("one", 4),
+        ):
+            assert furu.create(objs, on=[backend]) == ["100"] * len(objs)
+
+    assert len(_sbatch_records(record_file)) == 1
+    steps = [r["argv"] for r in _read_records(record_file) if r["executable"] == "srun"]
+    asked = Counter(arg for argv in steps for arg in argv if arg.startswith("--gpus="))
+    assert asked == {"--gpus=1": 6, "--gpus=2": 1, "--gpus=4": 1}
+
+
 # --- fake Slurm ----------------------------------------------------------------------
 
 
@@ -960,6 +1106,20 @@ def _install_fake_slurm(
                         print(f"{job_id}_{task_id} {state}")
             else:
                 print(f"{job_id}_{task_spec} {state}")
+        """,
+    )
+    _write_executable(
+        bin_dir / "srun",
+        """
+        import json
+        import os
+        import sys
+
+        with open(os.environ["FURU_FAKE_SLURM_RECORD_FILE"], "a") as file:
+            file.write(json.dumps({"executable": "srun", "argv": sys.argv[1:]}) + "\\n")
+        command = [arg for arg in sys.argv[1:] if not arg.startswith("--")]
+        start = sys.argv.index(command[0])
+        os.execv(command[0], sys.argv[start:])
         """,
     )
     _write_executable(bin_dir / "scontrol", 'print("ClusterName             = fake")')

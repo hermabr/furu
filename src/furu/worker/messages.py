@@ -14,6 +14,7 @@ from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 
 from furu.config import _Config
 from furu.logging import _group_label
+from furu.resources import Worker
 from furu.snapshot import CodeLocation
 from furu.spec_metadata import Metadata, Reuse, Throttle
 from furu.storage._layout import attempt_parent_in, run_name
@@ -67,6 +68,9 @@ class Job(Launch):
     # the spec class.
     class_dir: Path
     process: ProcessSettings
+    # The part of its worker it runs on, in a Slurm step, while others run on
+    # the rest. None if it has the worker to itself.
+    share: Worker | None = None
 
     @property
     def label(self) -> str:
@@ -130,6 +134,7 @@ class SlurmPool(_Message):
 
     kind: Literal["slurm"] = "slurm"
     max_workers: int
+    worker: Worker
     sbatch_args: list[str]
     pre_worker_commands: list[str]
     use_job_arrays: bool
@@ -141,6 +146,7 @@ class LocalPool(_Message):
 
     kind: Literal["local"] = "local"
     max_workers: int
+    worker: Worker
 
 
 type Pool = Annotated[SlurmPool | LocalPool, Field(discriminator="kind")]
@@ -150,6 +156,8 @@ class Batch(_Message):
     # Specs of one plan with the same name may share a create() call.
     batch: str
     cap: int
+    # As in Job.
+    share: Worker | None = None
 
 
 class Group(_Message):
