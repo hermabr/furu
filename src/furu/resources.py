@@ -19,10 +19,10 @@ class Worker:
     labels: tuple[str, ...] = ()
 
     def fits(self, job: Worker) -> bool:
-        """Whether ``job`` fits here, where GPUs can be short if it needs none."""
+        """Whether ``job`` fits here."""
         return (
             job.cpus <= self.cpus
-            and (job.gpus == 0 or job.gpus <= self.gpus)
+            and job.gpus <= self.gpus
             and job.memory_gib <= self.memory_gib
         )
 

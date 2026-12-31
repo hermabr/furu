@@ -1521,14 +1521,11 @@ class SizedRunLeaf(Spec):
         return "x"
 
 
-# Each worker has 8 GPUs with 2 CPUs each, and 4 more CPUs.
+# Each worker has 8 GPUs with 2 CPUs and 2 GiB each.
 SHARED = SlurmWorkerBackend(
     max_workers=4,
-    resources=SlurmResources(cpus_per_worker=20, gpus=8, memory=MemoryPerNode(20)),
-    job_sizes=(
-        Worker(memory_gib=1),
-        *(Worker(cpus=2 * n, gpus=n, memory_gib=2 * n) for n in (1, 4, 5)),
-    ),
+    resources=SlurmResources(cpus_per_worker=16, gpus=8, memory=MemoryPerNode(16)),
+    job_sizes=tuple(Worker(cpus=2 * n, gpus=n, memory_gib=2 * n) for n in (1, 2, 4)),
 )
 
 
@@ -1572,22 +1569,22 @@ def _connect(manager: Manager, backend: WorkerBackend, worker: str) -> None:
 
 
 def test_an_urgent_job_stops_the_least_urgent_ones_it_needs_the_room_of() -> None:
-    low = _sized(1, 1, 1, 1, 0, 1, 1)
+    low = _sized(1, 1, 1, 1, 1, 1)
     kept = [SizedRunLeaf(gpus=1, nth=10, preemptible=False)]
     manager = _manager([*low, *kept], backends=[SHARED])
     running = _fill(manager)
-    assert len(running) == 8  # one GPU is left
+    assert len(running) == 7  # one GPU is left
 
     _submit(manager, _sized(4), backends=[SHARED])
     assert _told_to_stop(manager) == []  # of the same launch priority
-    _submit(manager, (urgent := _sized(5)), backends=[SHARED], priority=1)
+    _submit(manager, (urgent := _sized(4)), backends=[SHARED], priority=1)
     stopped = _told_to_stop(manager)
-    # Neither the job that needs no GPU nor the one that is not to be stopped.
-    assert [lease.specs[0] for lease in stopped] == _ids([*low[2:4], *low[5:]])
+    # Only the 3 least urgent preemptible jobs, leaving kept and low[:3] running.
+    assert [lease.specs[0] for lease in stopped] == _ids(low[3:])
     assert _told_to_stop(manager) == []
 
     # What fits already waits too, until all of them have ended.
-    _submit(manager, _sized(0, limited=True), backends=[SHARED])
+    _submit(manager, _sized(1, limited=True), backends=[SHARED])
     for lease in stopped:
         assert _fill(manager) == []
         _end(manager, lease, KILLED)
@@ -1596,7 +1593,7 @@ def test_an_urgent_job_stops_the_least_urgent_ones_it_needs_the_room_of() -> Non
 
 
 def test_of_several_workers_the_one_with_the_least_to_lose_makes_room() -> None:
-    objs = _sized(5, 4, 4, 1, 1, 4, 4, 4)
+    objs = _sized(4, 4, 4, 1, 1, 4, 4, 4)
     manager = _manager(objs[:1], backends=[SHARED])
     (large,) = _fill(manager, "w1")
     _submit(manager, objs[1:3], backends=[SHARED], priority=1)
@@ -1691,11 +1688,11 @@ def test_specs_that_start_as_one_job_stop_only_one() -> None:
 
 def test_no_job_is_stopped_where_the_room_is_kept_for_another() -> None:
     other = replace(SHARED, labels=("other",))  # has no worker yet
-    kept = [SizedRunLeaf(gpus=5, nth=0, preemptible=False)]
-    manager = _manager([*kept, *_sized(1, 1)], backends=[SHARED])
+    kept = [SizedRunLeaf(gpus=4, nth=0, preemptible=False)]
+    manager = _manager([*kept, *_sized(2, 1)], backends=[SHARED])
     assert len(_fill(manager)) == 3
-    _submit(manager, _sized(4), backends=[SHARED], priority=3)
-    _submit(manager, _sized(5), backends=[SHARED, other], priority=2)
+    _submit(manager, _sized(8), backends=[SHARED], priority=3)
+    _submit(manager, _sized(4), backends=[SHARED, other], priority=2)
     assert _told_to_stop(manager) == []
 
 
@@ -1736,16 +1733,17 @@ def test_only_a_job_that_would_run_again_as_it_was_is_stopped() -> None:
 
 def test_a_worker_that_no_script_asks_for_makes_no_room() -> None:
     backend = replace(SHARED, max_workers=1)
-    kept = [SizedRunLeaf(gpus=1, nth=9, preemptible=False)]
-    manager = _manager([*kept, *_sized(5, 4)], backends=[SHARED])
+    manager = _manager(_sized(4, 4, 4), backends=[SHARED])
     first = _fill(manager, "w1")
-    assert _gpus(first) == [5] and _gpus(_fill(manager, "w2")) == [4, 1]
+    assert _gpus(first) == [4, 4] and _gpus(_fill(manager, "w2")) == [4]
     for script in manager.scripts:
         script.pools = {SHARED.pool_key: backend.pool()}
-    script, _ = _submit(manager, _sized(4), backends=[SHARED], priority=1)
+    script, _ = _submit(
+        manager, [SizedRunLeaf(gpus=4, nth=9)], backends=[SHARED], priority=1
+    )
     script.pools = {SHARED.pool_key: backend.pool()}
-    # It fits beside the jobs of w2, which gets no more.
-    assert _told_to_stop(manager) == first
+    # It fits beside the job of w2, which gets no more.
+    assert _told_to_stop(manager) == first[1:]
 
 
 def test_no_job_is_stopped_while_a_more_urgent_one_may_run_again() -> None:
@@ -1804,7 +1802,7 @@ def test_whatever_is_asked_for_only_less_urgent_jobs_stop_and_all_end(
 ) -> None:
     random = Random(seed)
     other = replace(SHARED, labels=("other",))
-    manager = _manager(_sized(0, 1), backends=[SHARED, other])
+    manager = _manager(_sized(1, 2), backends=[SHARED, other])
     workers = [(SHARED, f"w{n}") for n in range(random.randint(1, 3))]
     workers += [(other, f"o{n}") for n in range(random.randint(0, 2))]
     for backend, worker in workers:
@@ -1825,7 +1823,7 @@ def test_whatever_is_asked_for_only_less_urgent_jobs_stop_and_all_end(
             backends = random.choice([[SHARED], [SHARED, other], [other, SHARED]])
             objs = [
                 SizedRunLeaf(
-                    gpus=random.choice([0, 1, 1, 4, 5, 8]),
+                    gpus=random.choice([1, 1, 2, 4, 8]),
                     nth=100 * step + n,
                     # One in the other pool could take the slot meanwhile.
                     limited=random.random() < 0.2 and backends == [SHARED],
@@ -1875,46 +1873,58 @@ def test_a_worker_runs_the_jobs_that_fit_in_it_in_order() -> None:
             _end(manager, lease)
 
 
-def test_only_jobs_that_leave_the_first_its_share_go_ahead_of_it() -> None:
-    objs = _sized(*[1] * 9, 4, *[1] * 4, *[0] * 5)
+def test_the_worker_with_the_most_room_waits_for_the_first_job_that_does_not_fit() -> (
+    None
+):
+    objs = _sized(*[1] * 8, 4, *[1] * 4)
     manager = _manager(objs, backends=[SHARED])
 
-    # Of the 4 CPUs left, 2 are kept for the ninth.
     running = _fill(manager)
-    assert _gpus(running) == [1] * 8 + [0, 0]
-    _end(manager, running[0])
-    assert _gpus(_fill(manager)) == [1]
-    # Next is the one with 4 GPUs: no other gets one until it has them.
-    for lease in running[1:4]:
+    assert _gpus(running) == [1] * 8
+    # Next is the one with 4 GPUs: no smaller job goes ahead until it fits.
+    for lease in running[:3]:
         _end(manager, lease)
         assert _fill(manager) == []
-    _end(manager, running[4])
+    _end(manager, running[3])
     assert _gpus(_fill(manager)) == [4]
 
 
 def test_only_the_worker_with_the_most_room_keeps_it_for_the_first_job() -> None:
-    manager = _manager(_sized(5, 5, 4, *[1] * 6), backends=[SHARED])
-
-    (first,) = _fill(manager, "w1")
-    assert _gpus(_fill(manager, "w2")) == [5, 1, 1, 1]
+    # w1 gets [4, 1] (3 GPUs free -> keeps room for the waiting 4-GPU job).
+    # w2 gets [4, 2] (2 GPUs free -> passes over the 4-GPU job and runs [1, 1]).
+    manager = _manager(_sized(4, 1, 4, 2, 4, 1, 1), backends=[SHARED])
+    w1 = _fill(manager, "w1")
+    assert _gpus(w1) == [4, 1]
+    assert _gpus(_fill(manager, "w2")) == [4, 2, 1, 1]
     assert _fill(manager, "w1") == []
-    _end(manager, first)
-    assert _gpus(_fill(manager, "w1")) == [4, 1, 1, 1]
+    _end(manager, w1[1])
+    assert _gpus(_fill(manager, "w1")) == [4]
 
 
 def test_a_job_that_waits_for_room_keeps_its_place_in_its_throttle() -> None:
-    manager = _manager(_sized(5), backends=[SHARED])
-    (running,) = _fill(manager)
-    _submit(manager, _sized(4, 0, limited=True), backends=[SHARED])
+    # w1 has 3 GPUs free (keeps room); w2 has 2 GPUs free (passes over 4-GPU job).
+    manager = _manager(_sized(4, 1, 4, 2), backends=[SHARED])
+    w1 = _fill(manager, "w1")
+    assert _gpus(w1) == [4, 1]
+    assert _gpus(_fill(manager, "w2")) == [4, 2]
+    _submit(manager, _sized(4, 1, limited=True), backends=[SHARED])
 
-    assert _fill(manager) == []
-    _end(manager, running)
-    assert _gpus(_fill(manager)) == [4]
+    # Even on w2 (where keep=False), the 1-GPU job cannot take the 4-GPU job's throttle slot.
+    assert _fill(manager, "w2") == []
+    assert _fill(manager, "w1") == []
+    _end(manager, w1[1])
+    assert _gpus(_fill(manager, "w1")) == [4]
 
 
 @pytest.mark.parametrize(
     ("gpus", "workers"),
-    [([1] * 8, 1), ([1] * 9, 2), ([4, 1, 1, 1, 1], 1), ([5, 5, 5], 3), ([8] * 9, 4)],
+    [
+        ([1] * 8, 1),
+        ([1] * 9, 2),
+        ([4, 1, 1, 1, 1], 1),
+        ([4, 2, 4, 2, 4], 2),
+        ([8] * 9, 4),
+    ],
 )
 def test_demand_is_how_many_workers_the_jobs_fill(
     gpus: list[int], workers: int
@@ -1944,8 +1954,8 @@ class EqualSizedLeaf(Spec):
 
 def test_equal_priority_jobs_start_largest_share_first() -> None:
     objs = [
-        EqualSizedLeaf(gpus=0, value=0),
-        EqualSizedLeaf(gpus=1, value=1),
+        EqualSizedLeaf(gpus=1, value=0),
+        EqualSizedLeaf(gpus=2, value=1),
         EqualSizedLeaf(gpus=4, value=2),
         EqualSizedLeaf(gpus=8, value=3),
         EqualSizedLeaf(gpus=1, value=4, priority=1),
@@ -1957,7 +1967,7 @@ def test_equal_priority_jobs_start_largest_share_first() -> None:
     assert [lease.specs for lease in first] == [_ids([objs[4]])]
     # Once w2 takes the 8-GPU job, w1 runs the remaining equal-priority jobs largest first.
     assert _gpus(_fill(manager, "w2")) == [8]
-    assert _gpus(_fill(manager, "w1")) == [4, 1, 0]
+    assert _gpus(_fill(manager, "w1")) == [4, 2, 1]
 
 
 def test_equal_priority_stopped_batches_start_largest_share_first() -> None:
@@ -1974,6 +1984,48 @@ def test_equal_priority_stopped_batches_start_largest_share_first() -> None:
         _answer(manager, who, its)
     assert _gpus(_fill(manager, "w3")) == [8]
     assert _gpus(_fill(manager, "w4")) == [1]
+
+
+class CpuSizedLeaf(Spec):
+    cpus: int
+    memory_gib: int
+    nth: int
+
+    def metadata(self) -> Metadata:
+        return Metadata(priority=-self.nth)
+
+    def runs_on(self, worker: Worker) -> bool:
+        return worker.cpus >= self.cpus and worker.memory_gib >= self.memory_gib
+
+    def create(self) -> str:
+        return "x"
+
+
+def test_cpu_only_worker_packs_by_cpus_and_memory() -> None:
+    cpu_shared = SlurmWorkerBackend(
+        max_workers=2,
+        resources=SlurmResources(cpus_per_worker=8, memory=MemoryPerNode(16)),
+        job_sizes=(
+            Worker(cpus=2, memory_gib=2),
+            Worker(cpus=2, memory_gib=10),
+            Worker(cpus=6, memory_gib=4),
+        ),
+    )
+    objs = [
+        CpuSizedLeaf(cpus=2, memory_gib=10, nth=0),
+        CpuSizedLeaf(cpus=6, memory_gib=4, nth=1),
+        CpuSizedLeaf(cpus=2, memory_gib=2, nth=2),
+    ]
+    manager = _manager(objs, backends=[cpu_shared])
+    running = list(iter(lambda: _lease(manager, cpu_shared, worker="w1"), None))
+    # All three sum to 10 CPUs > 8; the first two fit (8 CPUs, 14 GiB).
+    assert [lease.specs for lease in running] == [_ids([objs[0]]), _ids([objs[1]])]
+    assert manager.demand(cpu_shared.pool_key) == 2
+
+    # An urgent 2-CPU, 10-GiB job needs memory, so it stops the 10-GiB job, not the 6-CPU one.
+    urgent = CpuSizedLeaf(cpus=2, memory_gib=10, nth=3)
+    _submit(manager, [urgent], backends=[cpu_shared], priority=1)
+    assert _told_to_stop(manager) == [running[0]]
 
 
 def test_the_manager_lets_go_of_a_slurm_worker_that_idles_too_long() -> None:
