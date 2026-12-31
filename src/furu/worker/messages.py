@@ -8,6 +8,7 @@ other path and sends ``submit``.
 from __future__ import annotations
 
 from pathlib import Path
+from secrets import token_hex
 from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
@@ -58,6 +59,8 @@ class Launch(_Message):
 
 class Job(Launch):
     kind: Literal["job"] = "job"
+    # New each time a job is handed out, so that a cancel stops only that one.
+    id: str = Field(default_factory=lambda: token_hex(8))
     # One create() call: the ids of the specs of one batch in row order, or of
     # one spec.
     specs: list[str]
@@ -89,6 +92,8 @@ class Job(Launch):
 
 class CancelMessage(_Message):
     kind: Literal["cancel"] = "cancel"
+    # The id of the job a worker is to stop. None from a script: all it asked for.
+    job: str | None = None
 
 
 class JobCompletedResult(_Message):
@@ -171,6 +176,7 @@ class Group(_Message):
     # that runs alone is a batch of one.
     pools: dict[str, Batch]
     throttle: Throttle | None
+    preemptible: bool
 
 
 class SubmitMessage(_Message):

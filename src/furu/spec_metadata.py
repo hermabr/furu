@@ -49,6 +49,10 @@ class Metadata:
     Of the jobs that wait for a worker, those of the launch with the highest
     priority go first, and of those the ones with the highest priority here.
     What a spec waits for does not get its priority.
+
+    A running job of a launch with a lower priority can be killed to make room
+    for a more urgent one, and runs again later in the same working folder.
+    preemptible=False keeps a job until it ends, e.g. one without checkpoints.
     """
 
     storage: Path = field(
@@ -60,6 +64,7 @@ class Metadata:
     throttle: Throttle | None = None
     code_version: CodeVersion = field(default_factory=lambda: get_config().code_version)
     priority: int = 0
+    preemptible: bool = True
 
     def __post_init__(self) -> None:
         if type(self.priority) is not int:

@@ -8,6 +8,7 @@ from collections.abc import Callable, Generator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+from random import Random
 from types import SimpleNamespace
 from typing import Any, cast
 from uuid import uuid4
@@ -1487,9 +1488,9 @@ def test_idle_workers_of_a_shared_slurm_pool_wait_as_its_scripts_ask(
     # the script with 3 workers asks, the others as the more patient one.
     assert left() == [0 - 10, 50 - 9, 100 - 8, 100 - 7]
     # A busy worker ranks before every idle one.
-    manager.leases[cast(ServerConnection, object())] = _Lease(
-        [], _job(RunLeaf(value=1)), "p", "busy", None, 0.0
-    )
+    busy = cast(ServerConnection, object())
+    job = _job(RunLeaf(value=1))
+    manager.leases[busy] = _Lease(busy, [], job, "p", "busy", None, True, 0.0)
     assert left() == [0 - 10, 0 - 9, 50 - 8, 100 - 7]
     # Only the scripts that are connected count: here the one with 3 workers.
     del manager.scripts[0]
@@ -1505,10 +1506,13 @@ class SizedRunLeaf(Spec):
     gpus: int
     nth: int
     limited: bool = False
+    preemptible: bool = True
 
     def metadata(self) -> Metadata:
         throttle = Throttle(name="sized", max_running=1) if self.limited else None
-        return Metadata(priority=-self.nth, throttle=throttle)
+        return Metadata(
+            priority=-self.nth, throttle=throttle, preemptible=self.preemptible
+        )
 
     def runs_on(self, worker: Worker) -> bool:
         return worker.gpus >= self.gpus
@@ -1530,13 +1534,332 @@ def _sized(*gpus: int, limited: bool = False) -> list[SizedRunLeaf]:
     return [SizedRunLeaf(gpus=n, nth=i, limited=limited) for i, n in enumerate(gpus)]
 
 
-def _fill(manager: Manager, worker: str = "w") -> list[_Lease]:
+def _fill(
+    manager: Manager, worker: str = "w", backend: WorkerBackend = SHARED
+) -> list[_Lease]:
     """Lease jobs to ``worker`` until it gets no more."""
-    return list(iter(lambda: _lease(manager, SHARED, worker=worker), None))
+    return list(iter(lambda: _lease(manager, backend, worker=worker), None))
 
 
 def _gpus(leases: Sequence[_Lease]) -> list[int]:
     return [lease.job.share.gpus if lease.job.share else -1 for lease in leases]
+
+
+KILLED = JobFailedResult(error="subprocess died: killed by signal 9 (SIGKILL)")
+
+
+def _told_to_stop(manager: Manager) -> list[_Lease]:
+    """The jobs that are stopped now, and not those that were told before."""
+    for key in manager.last_asked:
+        manager._check_stopped(key)
+    before = {lease for lease in manager.leases.values() if lease.gives_way}
+    manager._make_room()
+    stopped = [
+        lease
+        for lease in manager.leases.values()
+        if lease.gives_way and lease not in before
+    ]
+    cancelled = {m.job for _, m in manager.outbox if isinstance(m, CancelMessage)}
+    assert {lease.job.id for lease in stopped} <= cancelled
+    return stopped
+
+
+def _connect(manager: Manager, backend: WorkerBackend, worker: str) -> None:
+    manager.workers[cast(ServerConnection, object())] = backend.pool_key, worker
+
+
+def test_an_urgent_job_stops_the_least_urgent_ones_it_needs_the_room_of() -> None:
+    low = _sized(1, 1, 1, 1, 1, 1)
+    kept = [SizedRunLeaf(gpus=1, nth=10, preemptible=False)]
+    manager = _manager([*low, *kept], backends=[SHARED])
+    running = _fill(manager)
+    assert len(running) == 7  # one GPU is left
+
+    _submit(manager, _sized(4), backends=[SHARED])
+    assert _told_to_stop(manager) == []  # of the same launch priority
+    _submit(manager, (urgent := _sized(4)), backends=[SHARED], priority=1)
+    stopped = _told_to_stop(manager)
+    # Only the 3 least urgent preemptible jobs, leaving kept and low[:3] running.
+    assert [lease.specs[0] for lease in stopped] == _ids(low[3:])
+    assert _told_to_stop(manager) == []
+
+    # What fits already waits too, until all of them have ended.
+    _submit(manager, _sized(1, limited=True), backends=[SHARED])
+    for lease in stopped:
+        assert _fill(manager) == []
+        _end(manager, lease, KILLED)
+    assert _fill(manager)[0].specs == _ids(urgent)
+    assert _told_to_stop(manager) == []
+
+
+def test_of_several_workers_the_one_with_the_least_to_lose_makes_room() -> None:
+    objs = _sized(4, 4, 4, 1, 1, 4, 4, 4)
+    manager = _manager(objs[:1], backends=[SHARED])
+    (large,) = _fill(manager, "w1")
+    _submit(manager, objs[1:3], backends=[SHARED], priority=1)
+    fours = _fill(manager, "w2")
+    _submit(manager, objs[3:4], backends=[SHARED], priority=-1)
+    _fill(manager, "w1")
+    kept = [SizedRunLeaf(gpus=8, nth=0, preemptible=False)]
+    _submit(manager, kept, backends=[SHARED], priority=-2)
+    _fill(manager, "w3")
+
+    _submit(manager, objs[4:5], backends=[SHARED], priority=2)
+    assert _told_to_stop(manager) == []  # it fits on w1 as it is
+    assert _gpus(_fill(manager, "w1")) == [1]
+    # One at a time: where the first starts decides what the next one needs.
+    _submit(manager, objs[5:7], backends=[SHARED], priority=2)
+    assert _told_to_stop(manager) == [large]
+    _submit(manager, objs[7:8], backends=[SHARED], priority=2)
+    assert _told_to_stop(manager) == []
+    _end(manager, large, KILLED)
+    assert _told_to_stop(manager) == []  # it is about to start
+    assert _gpus(_fill(manager, "w1")) == [4]
+    assert _told_to_stop(manager) == fours[1:]
+    _end(manager, fours[1], KILLED)
+    assert _gpus(_fill(manager, "w2")) == [4]
+
+
+@pytest.mark.parametrize("result", [KILLED, JobCompletedResult()])
+def test_a_stopped_job_runs_again_as_it_was_and_loses_no_retry(
+    result: JobResult,
+) -> None:
+    batch = [BatchedRunLeaf(value=value) for value in range(2)]
+    manager = _manager(batch, backends=[CPU_POOL])
+    lease = _leased(manager)
+    _submit(manager, [BatchedRunLeaf(value=9)], plan_path=_plan("e2"))
+    _submit(manager, [RunLeaf(value=2)], priority=1)
+    assert _told_to_stop(manager) == [lease]
+    assert any(isinstance(message, WarningMessage) for message in _sent(manager))
+    _end(manager, lease, result)
+
+    assert len(_sent(manager)) == (0 if result is KILLED else 1)
+    assert _leased(manager).specs == _ids([RunLeaf(value=2)])
+    assert _leased(manager).specs == _ids([BatchedRunLeaf(value=9)])
+    after = _lease(manager)
+    assert (after and after.specs) == (lease.specs if result is KILLED else None)
+
+
+def test_no_job_is_stopped_for_one_that_would_not_start_then() -> None:
+    limited = [LimitedRunLeaf(value=value) for value in range(3)]
+    manager = _manager(limited[:2])
+    first, _ = _leased(manager), _leased(manager)
+    _submit(manager, limited[2:], plan_path=_plan("e2"), priority=1)
+    assert _told_to_stop(manager) == []  # its throttle is full
+    _end(manager, first)
+    # A worker of the other pool that can run it is free.
+    _connect(manager, GPU_POOL, "w0")
+    assert _told_to_stop(manager) == []
+    manager.workers.clear()
+    # Nobody would run it again.
+    manager._drop(manager.scripts[0])
+    assert _told_to_stop(manager) == []
+
+
+def test_one_job_makes_room_for_an_urgent_one_that_two_pools_can_run() -> None:
+    manager = _manager([RunLeaf(value=value) for value in range(2)])
+    _leased(manager, CPU_POOL)
+    newest = _leased(manager, GPU_POOL)
+    _submit(manager, [RunLeaf(value=2)], plan_path=_plan("e2"), priority=1)
+    assert _told_to_stop(manager) == [newest]
+    assert _told_to_stop(manager) == []
+
+
+def test_the_least_urgent_of_the_jobs_on_several_workers_is_stopped() -> None:
+    manager = _manager([RunLeaf(value=0)])
+    least = _leased(manager)
+    _submit(manager, [RunLeaf(value=1)], priority=1)
+    _leased(manager)
+    _submit(manager, [RunLeaf(value=2)], priority=2)
+    assert _told_to_stop(manager) == [least]
+
+
+def test_specs_that_start_as_one_job_stop_only_one() -> None:
+    manager = _manager([RunLeaf(value=value) for value in range(2)])
+    _leased(manager), _leased(manager)
+    batch = [BatchedRunLeaf(value=value) for value in range(2)]
+    _submit(manager, batch, priority=1)
+    _submit(manager, batch[:1], priority=2)
+    (lease,) = _told_to_stop(manager)
+    _end(manager, lease, KILLED)
+    assert _leased(manager).specs == _ids(batch)
+    assert _told_to_stop(manager) == []
+
+
+def test_no_job_is_stopped_where_the_room_is_kept_for_another() -> None:
+    other = replace(SHARED, labels=("other",))  # has no worker yet
+    kept = [SizedRunLeaf(gpus=4, nth=0, preemptible=False)]
+    manager = _manager([*kept, *_sized(2, 1)], backends=[SHARED])
+    assert len(_fill(manager)) == 3
+    _submit(manager, _sized(8), backends=[SHARED], priority=3)
+    _submit(manager, _sized(4), backends=[SHARED, other], priority=2)
+    assert _told_to_stop(manager) == []
+
+
+def test_a_job_nobody_wants_leaves_its_room_to_the_urgent_one() -> None:
+    manager = _manager([RunLeaf(value=0)])
+    _leased(manager)
+    _submit(manager, [RunLeaf(value=1)])
+    unwanted = _leased(manager)
+    manager._tell_to_stop(unwanted)  # as _cancel does
+    manager._drop(manager.scripts[1])
+    _submit(manager, [RunLeaf(value=2)], priority=1)
+    assert _told_to_stop(manager) == []
+    # One who asks for it before it ended does not lose a retry.
+    _submit(manager, [RunLeaf(value=1)])
+    _sent(manager)
+    _end(manager, unwanted, KILLED)
+    assert _sent(manager) == []
+    assert _leased(manager).specs == _ids([RunLeaf(value=2)])
+    assert _leased(manager).specs == _ids([RunLeaf(value=1)])
+
+
+def test_only_a_job_that_would_run_again_as_it_was_is_stopped() -> None:
+    batch = [BatchedRunLeaf(value=value) for value in range(2)]
+    manager = _manager(batch)
+    lease = _leased(manager)
+    for spec in batch:
+        _submit(manager, [spec], plan_path=_plan(f"e{spec.value}"))
+    # Two scripts now answer for one spec each, so its folder would be of no use.
+    manager._drop(manager.scripts.pop(0))
+    _submit(manager, [RunLeaf(value=2)], priority=1)
+    assert _told_to_stop(manager) == []
+    # Once one script answers for both, it is.
+    _submit(manager, batch)
+    for _ in batch:
+        manager._drop(manager.scripts.pop(0))
+    assert _told_to_stop(manager) == [lease]
+
+
+def test_a_worker_that_no_script_asks_for_makes_no_room() -> None:
+    backend = replace(SHARED, max_workers=1)
+    manager = _manager(_sized(4, 4, 4), backends=[SHARED])
+    first = _fill(manager, "w1")
+    assert _gpus(first) == [4, 4] and _gpus(_fill(manager, "w2")) == [4]
+    for script in manager.scripts:
+        script.pools = {SHARED.pool_key: backend.pool()}
+    script, _ = _submit(
+        manager, [SizedRunLeaf(gpus=4, nth=9)], backends=[SHARED], priority=1
+    )
+    script.pools = {SHARED.pool_key: backend.pool()}
+    # It fits beside the job of w2, which gets no more.
+    assert _told_to_stop(manager) == first[1:]
+
+
+def test_no_job_is_stopped_while_a_more_urgent_one_may_run_again() -> None:
+    manager = _manager([RunLeaf(value=0)], backends=[GPU_POOL])
+    other = _leased(manager, GPU_POOL)
+    low, urgent, large = _sized(4, 4, 8)
+    _submit(manager, [low], backends=[SHARED])
+    _submit(manager, [urgent], backends=[SHARED], priority=2)
+    running = _fill(manager)
+    assert _gpus(running) == [4, 4]
+    _submit(manager, [large], backends=[SHARED], priority=1)
+    _end(manager, running[0], JobFailedResult(error="boom"))
+    # Its script has yet to answer, which another pool does not wait for.
+    assert _told_to_stop(manager) == []
+    _submit(manager, [RunLeaf(value=1)], backends=[GPU_POOL], priority=1)
+    assert _told_to_stop(manager) == [other]
+
+
+def test_waiting_does_not_spin_while_a_job_is_stopping() -> None:
+    limited = [LimitedRunLeaf(value=0)]
+    manager = _manager(limited)
+    _end(manager, _leased(manager))
+    with manager.lock:
+        manager._wait()  # its min_seconds are over
+        started = time.monotonic()
+        manager._wait(0.05)
+    assert time.monotonic() - started >= 0.05
+
+
+def test_a_retry_of_an_urgent_job_finds_the_room_that_was_made_for_it() -> None:
+    leaf, urgent = RunLeaf(value=1), RunLeaf(value=2)
+    manager = _manager([leaf])
+    lease = _leased(manager)
+    script, run = _submit(manager, [urgent], plan_path=_plan("e2"), priority=1)
+    assert _told_to_stop(manager) == [lease]
+    _sent(manager)
+    _end(manager, lease, KILLED)
+    _sent(manager)
+
+    for _ in range(run.max_retries_per_object + 1):
+        attempt = _leased(manager)
+        assert attempt.specs == [urgent.object_id]
+        _end(manager, attempt, JobFailedResult(error="boom"))
+        assert _lease(manager) is None  # its script has yet to say what happens
+        _answer(manager, script, run)
+        # Before its folder was looked at, another worker asks.
+        free = cast(ServerConnection, object())
+        if urgent.object_id not in manager.gave_up:
+            assert manager._hand_out(free, CPU_POOL.pool_key, "w", {}) is None
+    assert _leased(manager).specs == [leaf.object_id]
+
+
+@pytest.mark.parametrize("seed", range(20))
+def test_whatever_is_asked_for_only_less_urgent_jobs_stop_and_all_end(
+    seed: int,
+) -> None:
+    random = Random(seed)
+    other = replace(SHARED, labels=("other",))
+    manager = _manager(_sized(1, 2), backends=[SHARED, other])
+    workers = [(SHARED, f"w{n}") for n in range(random.randint(1, 3))]
+    workers += [(other, f"o{n}") for n in range(random.randint(0, 2))]
+    for backend, worker in workers:
+        _connect(manager, backend, worker)
+
+    def fill() -> list[_Lease]:
+        return [
+            lease
+            for backend, worker in random.sample(workers, len(workers))
+            for lease in _fill(manager, worker, backend)
+        ]
+
+    def launch(lease: _Lease) -> int:
+        return max(manager.dag.nodes[spec].priority for spec in lease.specs)
+
+    for step in range(60):
+        if step < 40 and random.random() < 0.5:
+            backends = random.choice([[SHARED], [SHARED, other], [other, SHARED]])
+            objs = [
+                SizedRunLeaf(
+                    gpus=random.choice([1, 1, 2, 4, 8]),
+                    nth=100 * step + n,
+                    # One in the other pool could take the slot meanwhile.
+                    limited=random.random() < 0.2 and backends == [SHARED],
+                    preemptible=random.random() < 0.8,
+                )
+                for n in range(random.randint(1, 4))
+            ]
+            _submit(manager, objs, backends=backends, priority=random.randint(0, 3))
+        # Until nothing more changes, no job ends by itself.
+        for _ in range(100):
+            # Otherwise one may be about to start on a worker of the other pool.
+            if taken := random.random() < 0.5:
+                fill()
+            stopped = _told_to_stop(manager)
+            started = []
+            for lease in stopped:
+                assert manager.placed[lease.specs[0]].preemptible
+                _end(manager, lease, KILLED)
+                started += fill()
+            # One that needed the room has it, unless a throttle slot came free too.
+            if taken and not any(lease.throttle for lease in stopped):
+                for lease in stopped:
+                    assert any(
+                        launch(one) > launch(lease) and one.worker == lease.worker
+                        for one in started
+                    )
+            if not stopped and not fill():
+                break
+        else:
+            raise AssertionError("jobs stop one another for ever")
+        running = list(manager.leases.values())
+        if running and random.random() < 0.7:
+            _end(manager, random.choice(running))
+    while manager.placed:
+        fill()
+        _end(manager, next(iter(manager.leases.values())))
 
 
 def test_a_worker_runs_the_jobs_that_fit_in_it_in_order() -> None:
@@ -1699,6 +2022,11 @@ def test_cpu_only_worker_packs_by_cpus_and_memory() -> None:
     assert [lease.specs for lease in running] == [_ids([objs[0]]), _ids([objs[1]])]
     assert manager.demand(cpu_shared.pool_key) == 2
 
+    # An urgent 2-CPU, 10-GiB job needs memory, so it stops the 10-GiB job, not the 6-CPU one.
+    urgent = CpuSizedLeaf(cpus=2, memory_gib=10, nth=3)
+    _submit(manager, [urgent], backends=[cpu_shared], priority=1)
+    assert _told_to_stop(manager) == [running[0]]
+
 
 def test_the_manager_lets_go_of_a_slurm_worker_that_idles_too_long() -> None:
     manager = Manager(url="ws://unused", manager_dir=None)
@@ -1813,17 +2141,14 @@ def _old_folder(ids: Sequence[str]) -> str:
         # 25 are unstarted: a worker of 20 gets 6 to 25, and the stopped batch
         # stays whole.
         (30, LARGE, range(6, 26), False, range(26, 31)),
-        # Only 3 are: it gets those and the stopped 5 as one batch of 8.
-        (8, LARGE, [6, 7, 8, 1, 2, 3, 4, 5], True, []),
-        # 18 are: it gets those and specs 1 and 2, and 3 to 5 are unstarted.
-        (23, LARGE, [*range(6, 24), 1, 2], True, [3, 4, 5]),
-        # Alone it goes out as it was, and continues in its folder.
+        # Only 3 are: the stopped batch goes out alone, and continues in its folder.
+        (8, LARGE, range(6, 9), False, range(1, 6)),
         (5, LARGE, range(1, 6), False, []),
         # Too large for the worker that asks, it is cut.
         (5, TINY, [1, 2], True, [3, 4, 5]),
     ],
 )
-def test_a_worker_is_filled_with_unstarted_specs_then_stopped_batches(
+def test_a_stopped_batch_goes_out_alone_after_the_unstarted_specs(
     count: int,
     pool: LocalThreadWorkerBackend,
     handed: Sequence[int],
@@ -1840,7 +2165,7 @@ def test_a_worker_is_filled_with_unstarted_specs_then_stopped_batches(
     for warning in warnings:
         assert isinstance(warning, WarningMessage)
         assert warning.reason.endswith(f"stays in attempts/: {_old_folder(ids)}")
-    # What a worker of 5 gets next: unstarted specs.
+    # What a worker of 5 gets next.
     after = _lease(manager, SMALL)
     assert (after.specs if after else []) == [ids[number - 1] for number in then]
     assert _sent(manager) == []
@@ -1955,11 +2280,10 @@ def test_a_slow_probe_does_not_starve_handing_out_a_lease(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     started = [SweepLeaf(value=0)]
-    extra = SweepLeaf(value=1)
     folder = attempt_parent(started) / "free__9f3c2a7d51b0e6a4"
     folder.mkdir(parents=True)
     events.start(folder, [started[0]._artifact_hash], _plan(), _plan())
-    manager = _manager([*started, extra], backends=[SMALL])
+    manager = _manager(started, backends=[SMALL])
     manager.scripts[0].connection = cast(
         ServerConnection, type("Sink", (), {"send": lambda self, _: None})()
     )
@@ -1980,7 +2304,7 @@ def test_a_slow_probe_does_not_starve_handing_out_a_lease(
     lease = manager._lease(connection, pool=SMALL.pool_key, worker="w")
 
     assert lease is not None
-    assert set(lease.specs) == set(_ids([*started, extra]))
+    assert lease.specs == _ids(started)
     assert probes == 1
 
 
@@ -2239,12 +2563,12 @@ def test_manager_shutdown_forwards_the_cancel_of_a_script_that_just_left(
     ) as manager:
         script = _submit_over(manager, RunLeaf(value=1))
         worker = _connect_worker(manager.url)
-        Job.model_validate_json(worker.recv(timeout=5))
+        job = Job.model_validate_json(worker.recv(timeout=5))
         script.send(CancelMessage().model_dump_json())
         script.close()
 
     assert server_message_adapter.validate_json(worker.recv(timeout=5)) == (
-        CancelMessage()
+        CancelMessage(job=job.id)
     )
 
 
@@ -2629,22 +2953,35 @@ def test_a_worker_ends_its_warm_child_before_it_asks_for_a_job_beside_another(
     assert did == ["run", "close", "ask", "run", "close"]
 
 
-def test_worker_loop_cancel_kills_running_job(tmp_path: Path) -> None:
-    leaf = GatedRunLeaf(value=1, release_file=str(tmp_path / "go"))
+@pytest.mark.parametrize("early", [False, True])
+def test_a_cancel_stops_the_job_it_names_and_no_other(
+    tmp_path: Path, early: bool
+) -> None:
+    first, *others = [
+        GatedRunLeaf(value=value, release_file=str(tmp_path / f"go{value}"))
+        for value in range(3)
+    ]
+    jobs = [_job(first), *map(_job, others)]
     results: list[JobResult] = []
 
     def handler(connection: ServerConnection) -> None:
-        connection.send(_job(leaf).model_dump_json())
-        connection.send(CancelMessage().model_dump_json())
-        results.append(job_result_adapter.validate_json(connection.recv(timeout=10)))
+        for job, cancelled in zip(jobs, (jobs[0], jobs[0], jobs[2])):
+            messages = [job, CancelMessage(job=cancelled.id)]
+            for message in reversed(messages) if early else messages:
+                connection.send(message.model_dump_json())
+            if job is jobs[1]:
+                (tmp_path / "go1").touch()
+            results.append(job_result_adapter.validate_json(connection.recv()))
 
     with _serve(handler) as url:
         worker_loop(f"{url}/workers/cpu/test-worker")
 
-    (result,) = results
-    assert isinstance(result, JobFailedResult)
-    assert result.error.endswith("subprocess died: killed by signal 9 (SIGKILL)")
-    assert not leaf.done
+    killed, completed, killed_too = results
+    for result in (killed, killed_too):
+        assert isinstance(result, JobFailedResult)
+        assert result.error.endswith("subprocess died: killed by signal 9 (SIGKILL)")
+    assert isinstance(completed, JobCompletedResult)
+    assert [leaf.done for leaf in (first, *others)] == [False, True, False]
 
 
 def test_worker_finishes_its_job_after_losing_the_manager(
